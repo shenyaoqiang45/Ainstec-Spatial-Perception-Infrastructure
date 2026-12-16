@@ -1,0 +1,14 @@
+/build*/
+/test_roundtrip.acam
+/out/
+/install/
+/dist/
+/.venv/
+/.vs/
+/.pytest_cache/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+/ros2/build/
+/ros2/install/
+/ros2/log/
