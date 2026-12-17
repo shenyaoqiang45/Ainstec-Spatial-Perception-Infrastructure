@@ -336,6 +336,44 @@ int main() {
     }
 
     {
+        // A06 residual auditability: coplanar points + known normal deviation.
+        auto plane_session = open_mock("fixture-plane");
+        expect(static_cast<bool>(plane_session.start(manual("points-only"))), "start fixture-plane");
+        auto plane_frame = plane_session.capture(1000);
+        expect(plane_frame.ok(), "fixture-plane capture");
+        GeometryQuery pq;
+        pq.input = GeometryInput::POINTS;
+        pq.frame_id = "a/depth";
+        auto planes = get_planes(plane_frame.value(), pq);
+        expect(planes.ok() && planes.value().items.size() == 1, "A06 coplanar yields one plane");
+        const auto& p = planes.value().items[0];
+        expect(std::fabs(p.normal[0]) < 1e-6 && std::fabs(p.normal[1]) < 1e-6 &&
+                   std::fabs(p.normal[2] - 1.0) < 1e-6,
+               "A06 plane normal is +Z");
+        expect(std::fabs(p.offset_m + 1.0) < 1e-6, "A06 plane offset is -1 for z=1");
+        expect(p.residual_rms_m < 1e-9, "A06 perfect coplanar residual ~ 0");
+        plane_session.close();
+
+        auto noisy_session = open_mock("fixture-plane-noisy");
+        expect(static_cast<bool>(noisy_session.start(manual("points-only"))), "start fixture-plane-noisy");
+        auto noisy_frame = noisy_session.capture(1000);
+        expect(noisy_frame.ok(), "fixture-plane-noisy capture");
+        auto noisy = get_planes(noisy_frame.value(), pq);
+        expect(noisy.ok() && noisy.value().items.size() == 1, "A06 noisy yields one plane");
+        const auto& np = noisy.value().items[0];
+        expect(std::fabs(np.normal[0]) < 1e-5 && std::fabs(np.normal[1]) < 1e-5 &&
+                   std::fabs(np.normal[2] - 1.0) < 1e-5,
+               "A06 noisy plane stays +Z");
+        // Center raised by 0.05 m: best-fit plane is z=1.01, residual sqrt((4*0.01^2+0.04^2)/5)=0.02.
+        const double expected = 0.02;
+        expect(std::fabs(np.offset_m + 1.01) < 1e-5, "A06 noisy offset follows mean plane");
+        expect(std::fabs(np.residual_rms_m - expected) < 1e-5,
+               "A06 residual reflects known normal deviation");
+        expect(np.residual_rms_m > 1e-3, "A06 noisy residual is distinguishable from perfect");
+        noisy_session.close();
+    }
+
+    {
         auto session = open_mock("rgbd");
         session.start(manual("visual"));
         auto frame = session.capture(1000).value();

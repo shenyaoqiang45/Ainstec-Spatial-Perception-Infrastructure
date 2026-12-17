@@ -282,6 +282,61 @@ Result<ObservationGrid> observe_grid(const SpatialFrame& frame, const GridSpec& 
     return out;
 }
 
+Vec3 cross3(const Vec3& a, const Vec3& b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+double norm3(const Vec3& v) {
+    return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+// Smallest-eigenvalue eigenvector of a 3x3 symmetric covariance via Jacobi.
+Vec3 pca_normal(double cxx, double cxy, double cxz, double cyy, double cyz, double czz) {
+    double a[3][3] = {{cxx, cxy, cxz}, {cxy, cyy, cyz}, {cxz, cyz, czz}};
+    double v[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (int iter = 0; iter < 32; ++iter) {
+        int p = 0, q = 1;
+        double max_off = std::fabs(a[0][1]);
+        if (std::fabs(a[0][2]) > max_off) { max_off = std::fabs(a[0][2]); p = 0; q = 2; }
+        if (std::fabs(a[1][2]) > max_off) { max_off = std::fabs(a[1][2]); p = 1; q = 2; }
+        if (max_off < 1e-15) break;
+        const double app = a[p][p], aqq = a[q][q], apq = a[p][q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = (tau >= 0 ? 1.0 : -1.0) / (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = a[q][p] = 0;
+        for (int r = 0; r < 3; ++r) {
+            if (r == p || r == q) continue;
+            const double arp = a[r][p], arq = a[r][q];
+            a[r][p] = a[p][r] = c * arp - s * arq;
+            a[r][q] = a[q][r] = s * arp + c * arq;
+        }
+        for (int r = 0; r < 3; ++r) {
+            const double vrp = v[r][p], vrq = v[r][q];
+            v[r][p] = c * vrp - s * vrq;
+            v[r][q] = s * vrp + c * vrq;
+        }
+    }
+    int best = 0;
+    if (a[1][1] < a[best][best]) best = 1;
+    if (a[2][2] < a[best][best]) best = 2;
+    Vec3 normal{v[0][best], v[1][best], v[2][best]};
+    const double n = norm3(normal);
+    if (!(n > 1e-12)) return {0, 0, 1};
+    normal[0] /= n;
+    normal[1] /= n;
+    normal[2] /= n;
+    if (normal[2] < 0) {
+        normal[0] = -normal[0];
+        normal[1] = -normal[1];
+        normal[2] = -normal[2];
+    }
+    return normal;
+}
+
 std::vector<PlaneGeometry> fit_planes(const std::vector<Hit>& hits) {
     std::vector<PlaneGeometry> planes;
     if (hits.size() < 3) return planes;
@@ -297,22 +352,39 @@ std::vector<PlaneGeometry> fit_planes(const std::vector<Hit>& hits) {
     mean[1] *= inv;
     mean[2] *= inv;
 
-    const Vec3& a = hits[0].grid_m;
-    const Vec3& b = hits[1].grid_m;
-    const Vec3& c = hits[2].grid_m;
-    Vec3 ab{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
-    Vec3 ac{c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-    Vec3 normal{ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2],
-                ab[0] * ac[1] - ab[1] * ac[0]};
-    double norm = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
-    if (!(norm > 1e-12)) {
-        // Degenerate triple: fall back to a horizontal plane through the mean.
-        normal = {0, 0, 1};
-        norm = 1;
+    double cxx = 0, cxy = 0, cxz = 0, cyy = 0, cyz = 0, czz = 0;
+    for (const auto& hit : hits) {
+        const double dx = hit.grid_m[0] - mean[0];
+        const double dy = hit.grid_m[1] - mean[1];
+        const double dz = hit.grid_m[2] - mean[2];
+        cxx += dx * dx;
+        cxy += dx * dy;
+        cxz += dx * dz;
+        cyy += dy * dy;
+        cyz += dy * dz;
+        czz += dz * dz;
     }
-    normal[0] /= norm;
-    normal[1] /= norm;
-    normal[2] /= norm;
+
+    Vec3 normal = pca_normal(cxx, cxy, cxz, cyy, cyz, czz);
+    if (!(norm3(normal) > 0)) {
+        const Vec3& a = hits[0].grid_m;
+        const Vec3& b = hits[1].grid_m;
+        const Vec3& cpt = hits[2].grid_m;
+        normal = cross3({b[0] - a[0], b[1] - a[1], b[2] - a[2]},
+                        {cpt[0] - a[0], cpt[1] - a[1], cpt[2] - a[2]});
+        const double n = norm3(normal);
+        if (!(n > 1e-12)) normal = {0, 0, 1};
+        else {
+            normal[0] /= n;
+            normal[1] /= n;
+            normal[2] /= n;
+            if (normal[2] < 0) {
+                normal[0] = -normal[0];
+                normal[1] = -normal[1];
+                normal[2] = -normal[2];
+            }
+        }
+    }
 
     PlaneGeometry plane;
     plane.normal = normal;

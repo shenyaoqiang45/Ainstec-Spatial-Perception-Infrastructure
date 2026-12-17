@@ -35,8 +35,8 @@ python ros2/spatial_node.py --kind MOCK --locator rgbd --profile visual
 ## 验收状态（离线）
 
 - P0：Mock / 回放下跨来源身份、单位、时间、标定一致性由 `test_spatial` 覆盖。**实机可靠性验收未完成**（默认验证不打开相机）。
-- P1：`get_free_space` / `LocalMap` 共享观测判定；无效深度不判空；缺变换拒绝融合；§7.3 向量可复核。
-- P2：MCP 暴露只读空间查询与地图工具。移除外围适配（不编译/不运行 ROS、MCP）后，核心 C++ 测试仍通过。
+- P1：`get_free_space` / `LocalMap` 共享观测判定；无效深度不判空；缺变换拒绝融合；§7.3 向量可复核；平面法向/offset/`residual_rms_m` 可用 `fixture-plane` / `fixture-plane-noisy` 复核。
+- P2：MCP 与 ROS 2（`spatial/query_*` Trigger 服务）提供同一套只读空间查询；移走适配后核心 C++ 测试仍通过。
 
 ## 边界
 

@@ -28,6 +28,8 @@ const std::vector<MockSpec>& catalog() {
     static const std::vector<MockSpec> items = {
         {"fixture-a", "fixture-a", "Fixture A depth", false, false, true, Fault::NONE},
         {"fixture-endpoint", "fixture-endpoint", "Fixture endpoint-only depth", false, false, true, Fault::NONE},
+        {"fixture-plane", "fixture-plane", "Fixture coplanar points", false, false, true, Fault::NONE},
+        {"fixture-plane-noisy", "fixture-plane-noisy", "Fixture plane with known residual", false, false, true, Fault::NONE},
         {"rgbd", "mock-rgbd-0", "Mock RGB-D", true, false, false, Fault::NONE},
         {"rgbd-imu", "mock-imu-0", "Mock RGB-D with IMU", true, true, false, Fault::NONE},
         {"fault-empty", "mock-empty", "Mock empty frame", false, false, false, Fault::EMPTY},
@@ -89,12 +91,22 @@ public:
             caps.imu.camera_extrinsics = Support::SUPPORTED;
         }
         if (spec_.fixture) {
-            Profile profile;
-            profile.profile_id = "depth-only";
-            profile.modes = {Mode::MANUAL, Mode::CONTINUOUS};
-            profile.add("depth", PlaneSpec{PlaneFormat::DEPTH_F32_M, false, {1, 2}});
-            profile.depth_alignment = Alignment::NATIVE;
-            caps.profiles.push_back(profile);
+            if (spec_.locator == "fixture-plane" || spec_.locator == "fixture-plane-noisy") {
+                Profile profile;
+                profile.profile_id = "points-only";
+                profile.modes = {Mode::MANUAL, Mode::CONTINUOUS};
+                profile.add("points", PlaneSpec{PlaneFormat::XYZ_F32_M, false, {}});
+                caps.profiles.push_back(profile);
+                caps.streams["depth"] = Support::UNSUPPORTED;
+                caps.streams["points"] = Support::SUPPORTED;
+            } else {
+                Profile profile;
+                profile.profile_id = "depth-only";
+                profile.modes = {Mode::MANUAL, Mode::CONTINUOUS};
+                profile.add("depth", PlaneSpec{PlaneFormat::DEPTH_F32_M, false, {1, 2}});
+                profile.depth_alignment = Alignment::NATIVE;
+                caps.profiles.push_back(profile);
+            }
         } else {
             std::vector<std::string> visual{"depth", "points"};
             if (spec_.rgb) visual.insert(visual.begin(), "rgb");
@@ -148,7 +160,12 @@ public:
         if (profile_.has("depth")) observation.planes["depth"] = make_depth();
         if (profile_.has("rgb")) observation.planes["rgb"] = make_rgb();
         if (profile_.has("ir")) observation.planes["ir"] = make_ir();
-        if (profile_.has("points")) observation.planes["points"] = make_points(observation.planes["depth"]);
+        if (profile_.has("points")) {
+            if (spec_.locator == "fixture-plane" || spec_.locator == "fixture-plane-noisy")
+                observation.planes["points"] = make_plane_points();
+            else
+                observation.planes["points"] = make_points(observation.planes.at("depth"));
+        }
         ++index_;
         ++captures_;
         return observation;
@@ -198,10 +215,17 @@ private:
             CameraModel model;
             model.id = "k-d";
             model.frame_id = "a/depth";
-            model.width = 2;
-            model.height = 1;
-            model.fx = model.fy = 16;
-            model.cx = model.cy = 0;
+            if (spec_.locator == "fixture-plane" || spec_.locator == "fixture-plane-noisy") {
+                model.width = 3;
+                model.height = 3;
+                model.fx = model.fy = 16;
+                model.cx = model.cy = 1;
+            } else {
+                model.width = 2;
+                model.height = 1;
+                model.fx = model.fy = 16;
+                model.cx = model.cy = 0;
+            }
             model.distortion = Distortion::NONE;
             cal.intrinsics.push_back(model);
             return cal;
@@ -295,6 +319,29 @@ private:
         plane.format = PlaneFormat::IR8;
         plane.shape = {kHeight, kWidth};
         plane.data = std::vector<uint8_t>(kWidth * kHeight, 90);
+        return plane;
+    }
+
+    Plane make_plane_points() const {
+        // Known geometry in frame a/depth:
+        // five samples on z=1 (perfect) or center raised by +0.05 m (noisy).
+        // Perfect residual is 0; noisy best-fit residual is 0.02 (center +0.05 m).
+        Plane plane;
+        plane.frame_id = "a/depth";
+        plane.format = PlaneFormat::XYZ_F32_M;
+        const bool noisy = spec_.locator == "fixture-plane-noisy";
+        const float center_z = noisy ? 1.05f : 1.0f;
+        std::vector<float> xyz = {
+            -0.1f, -0.1f, 1.0f,
+             0.1f, -0.1f, 1.0f,
+            -0.1f,  0.1f, 1.0f,
+             0.1f,  0.1f, 1.0f,
+             0.0f,  0.0f, center_z,
+        };
+        std::vector<uint8_t> valid(5, 1);
+        plane.shape = {5, 3};
+        plane.data = std::move(xyz);
+        plane.valid_mask = std::move(valid);
         return plane;
     }
 

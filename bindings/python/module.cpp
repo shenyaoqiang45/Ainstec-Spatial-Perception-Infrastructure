@@ -433,6 +433,12 @@ PYBIND11_MODULE(ainstec_spatial, m) {
     m.def("get_scene_geometry", [](const SpatialFrame& frame, const GeometryQuery& query) {
         return unwrap(get_scene_geometry(frame, query));
     });
+    py::class_<GeometryResult<std::vector<PlaneGeometry>>>(m, "PlaneGeometryResult")
+        .def_readonly("meta", &GeometryResult<std::vector<PlaneGeometry>>::meta)
+        .def_readonly("items", &GeometryResult<std::vector<PlaneGeometry>>::items);
+    py::class_<GeometryResult<std::vector<ObstacleGeometry>>>(m, "ObstacleGeometryResult")
+        .def_readonly("meta", &GeometryResult<std::vector<ObstacleGeometry>>::meta)
+        .def_readonly("items", &GeometryResult<std::vector<ObstacleGeometry>>::items);
     m.def("get_planes", [](const SpatialFrame& frame, const GeometryQuery& query) {
         return unwrap(get_planes(frame, query));
     });

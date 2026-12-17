@@ -98,3 +98,30 @@ def test_no_imu_is_unsupported():
         session.subscribe_imu(4)
     assert caught.value.code == spatial.Status.UNSUPPORTED
     session.close()
+
+
+
+def test_plane_residual_is_auditable():
+    session = open_started("fixture-plane", "points-only")
+    frame = session.capture(1000)
+    query = spatial.GeometryQuery()
+    query.input = spatial.GeometryInput.POINTS
+    query.frame_id = "a/depth"
+    planes = spatial.get_planes(frame, query)
+    assert len(planes.items) == 1
+    plane = planes.items[0]
+    assert plane.normal[0] == pytest.approx(0.0, abs=1e-6)
+    assert plane.normal[1] == pytest.approx(0.0, abs=1e-6)
+    assert plane.normal[2] == pytest.approx(1.0, abs=1e-6)
+    assert plane.offset_m == pytest.approx(-1.0, abs=1e-6)
+    assert plane.residual_rms_m == pytest.approx(0.0, abs=1e-9)
+    session.close()
+
+    noisy = open_started("fixture-plane-noisy", "points-only")
+    frame = noisy.capture(1000)
+    planes = spatial.get_planes(frame, query)
+    assert len(planes.items) == 1
+    # Best-fit plane at z=1.01 => residual 0.02 for displacements [-0.01]*4 + [0.04].
+    assert planes.items[0].offset_m == pytest.approx(-1.01, abs=1e-5)
+    assert planes.items[0].residual_rms_m == pytest.approx(0.02, abs=1e-5)
+    noisy.close()
