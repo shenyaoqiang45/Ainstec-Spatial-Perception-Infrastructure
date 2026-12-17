@@ -1,4 +1,4 @@
-#include "providers.hpp"
+﻿#include "providers.hpp"
 #include "internal.hpp"
 
 #include <Camera.h>
@@ -10,7 +10,18 @@
 namespace ainstec::spatial::providers {
 namespace {
 
+// LIVE adapter transplanted from the verified libainstecmono path
+// (camsdk_c/src/ainstec_backend.cpp at e802942):
+//   Open -> SetValue(TriggerMode=SoftTrigger)
+//   each Capture() is one software-triggered grab
+//   OutputSettings remapped every capture from the negotiated profile
+//   vendor depth/points stay millimetres until depth_from_mm / points_from_mm
+//   extrinsic translation is converted to metres at the SpatialFrame boundary
+// Device stays open across Session stop/start; Close only runs on teardown.
+// This adapter never changes exposure, laser power, or other imaging params.
+
 std::mutex g_sdk_mu;
+std::mutex g_discover_mu;
 gen3d::Camera* g_sdk = nullptr;
 int g_sdk_refs = 0;
 
@@ -30,8 +41,8 @@ void release_sdk() {
     }
 }
 
-Error sdk_error(const char* what, int code) {
-    Error error(Status::CAPTURE_FAILED, std::string(what) + " failed");
+Error sdk_error(Status status, const char* what, int code) {
+    Error error(status, std::string(what) + " failed");
     error.backend_code = std::to_string(code);
     return error;
 }
@@ -44,23 +55,31 @@ public:
     }
 
     ~LiveSource() override {
-        stop();
+        cancel_ = true;
+        close_device();
         release_sdk();
     }
 
     Result<void> open_device() {
         std::lock_guard<std::mutex> lock(mu_);
-        const int opened = sdk_->Open(info_);
-        if (opened != AC_OK) return sdk_error("Open", opened);
-        // Software trigger is required by the vendor capture path. This adapter
-        // does not change exposure, laser, or other imaging parameters.
-        const int trigger = sdk_->SetValue(info_, "TriggerMode",
-                                           static_cast<int>(gen3d::Camera_SoftTrigger));
-        if (trigger != AC_OK) {
-            sdk_->Close(info_);
-            return sdk_error("SetValue(TriggerMode)", trigger);
+        if (opened_) return {};
+        try {
+            // Exact verified bring-up order from ainstec_backend.cpp.
+            const int opened = sdk_->Open(info_);
+            if (opened != AC_OK) return sdk_error(Status::CAPTURE_FAILED, "Open", opened);
+            const int trigger = sdk_->SetValue(info_, "TriggerMode",
+                                               static_cast<int>(gen3d::Camera_SoftTrigger));
+            if (trigger != AC_OK) {
+                try { sdk_->Close(info_); } catch (...) {}
+                return sdk_error(Status::CAPTURE_FAILED, "SetValue(TriggerMode)", trigger);
+            }
+        } catch (const std::exception& ex) {
+            return fail(Status::CAPTURE_FAILED, std::string("Open threw: ") + ex.what());
+        } catch (...) {
+            return fail(Status::CAPTURE_FAILED, "Open threw an unknown exception");
         }
         opened_ = true;
+        // rgbStatus is only valid after Open (libainstecmono architecture.md).
         rgb_ok_ = info_.rgbStatus == 0;
         return load_calibration();
     }
@@ -75,7 +94,7 @@ public:
         caps.streams["points"] = Support::SUPPORTED;
         caps.streams["ir"] = Support::SUPPORTED;
         caps.streams["normals"] = Support::SUPPORTED;
-        // No IMU API was found in the vendor headers used by this adapter.
+        // Vendor headers used here expose no IMU API.
         caps.streams["imu"] = Support::CAPABILITY_UNKNOWN;
         caps.imu.gyroscope = Support::CAPABILITY_UNKNOWN;
         caps.imu.accelerometer = Support::CAPABILITY_UNKNOWN;
@@ -114,14 +133,7 @@ public:
         profile_ = profile;
         epoch_ = epoch;
         cancel_ = false;
-        info_.outputSettings.sendPoint3D = profile.has("points");
-        info_.outputSettings.sendDepthmap = profile.has("depth");
-        info_.outputSettings.sendTexture = profile.has("rgb");
-        info_.outputSettings.sendRemapTexture = profile.has("ir");
-        info_.outputSettings.sendNormals = profile.has("normals");
-        info_.outputSettings.sendPointUV = false;
-        info_.outputSettings.sendTriangleIndices = false;
-        info_.outputSettings.sendPointColor = false;
+        apply_output_settings_locked(profile_);
         return {};
     }
 
@@ -129,14 +141,21 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if (cancel_) return fail(Status::CANCELLED, "live capture cancelled");
         if (!opened_) return fail(Status::DISCONNECTED, "live camera is closed");
+
+        // Remap outputs every grab, matching ainstec_backend capture().
+        apply_output_settings_locked(profile_);
+
         gen3d::FrameData data;
-        const int ret = sdk_->Capture(info_, data);
-        if (cancel_) return fail(Status::CANCELLED, "live capture cancelled");
-        if (ret != AC_OK) {
-            Error error = sdk_error("Capture", ret);
-            error.code = Status::DISCONNECTED;
-            return error;
+        int ret = AC_OK;
+        try {
+            ret = sdk_->Capture(info_, data);
+        } catch (const std::exception& ex) {
+            return fail(Status::CAPTURE_FAILED, std::string("Capture threw: ") + ex.what());
+        } catch (...) {
+            return fail(Status::CAPTURE_FAILED, "Capture threw an unknown exception");
         }
+        if (cancel_) return fail(Status::CANCELLED, "live capture cancelled");
+        if (ret != AC_OK) return sdk_error(Status::CAPTURE_FAILED, "Capture", ret);
 
         Observation observation;
         observation.source_index = data.frameInfo.frameIndex;
@@ -152,21 +171,26 @@ public:
         }
         observation.calibration = calibration_;
 
+        // Depth map size follows verified rule:
+        // DEPTH_MAP_ALIGN_CAMERA -> IR size; otherwise (incl. RGB align) -> texture size.
+        const bool align_camera = info_.camParam.depthType == DEPTH_MAP_ALIGN_CAMERA;
         const bool aligned_rgb = info_.camParam.depthType == DEPTH_MAP_ALIGN_RGB;
         const Id depth_frame = source_id_ + (aligned_rgb ? "/rgb" : "/depth");
-        const uint32_t depth_w = static_cast<uint32_t>(aligned_rgb ? info_.camParam.textureWidth
-                                                                   : info_.camParam.irWidth);
-        const uint32_t depth_h = static_cast<uint32_t>(aligned_rgb ? info_.camParam.textureHeight
-                                                                   : info_.camParam.irHeight);
+        const uint32_t depth_w = static_cast<uint32_t>(
+            align_camera ? info_.camParam.irWidth : info_.camParam.textureWidth);
+        const uint32_t depth_h = static_cast<uint32_t>(
+            align_camera ? info_.camParam.irHeight : info_.camParam.textureHeight);
         const Alignment alignment = aligned_rgb ? Alignment::TO_RGB : Alignment::NATIVE;
 
         if (profile_.has("depth")) {
             if (!data.depthmap || data.depthmapSize < static_cast<size_t>(depth_w) * depth_h) {
                 observation.invalid_streams.insert("depth");
             } else {
-                std::vector<float> mm(data.depthmap, data.depthmap + static_cast<size_t>(depth_w) * depth_h);
+                std::vector<float> mm(data.depthmap,
+                                      data.depthmap + static_cast<size_t>(depth_w) * depth_h);
                 auto plane = depth_from_mm(depth_frame, depth_w, depth_h, std::move(mm), alignment,
-                                           calibration_ ? std::optional<Id>("live-depth") : std::nullopt);
+                                           calibration_ ? std::optional<Id>("live-depth")
+                                                        : std::nullopt);
                 observation.planes["depth"] = std::move(plane);
             }
         }
@@ -182,7 +206,7 @@ public:
         if (profile_.has("rgb")) {
             const size_t need = static_cast<size_t>(info_.camParam.textureWidth) *
                                 info_.camParam.textureHeight * 3;
-            if (!data.texture || data.textureSize < need) {
+            if (!rgb_ok_ || !data.texture || data.textureSize < need) {
                 observation.invalid_streams.insert("rgb");
             } else {
                 Plane plane;
@@ -237,22 +261,43 @@ public:
     void cancel() noexcept override { cancel_ = true; }
 
     void stop() noexcept override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (opened_ && sdk_) {
-            sdk_->Close(info_);
-            opened_ = false;
-        }
+        // Verified ainstec_cam keeps the device open across pipeline stop/start.
+        // Only cancel in-flight work here; Close happens in the destructor.
+        cancel_ = true;
     }
 
 private:
+    void apply_output_settings_locked(const Profile& profile) {
+        gen3d::OutputSettings os{};
+        os.sendPoint3D = profile.has("points");
+        os.sendDepthmap = profile.has("depth");
+        os.sendTexture = profile.has("rgb");
+        os.sendRemapTexture = profile.has("ir");
+        os.sendNormals = profile.has("normals");
+        os.sendPointUV = false;
+        os.sendTriangleIndices = false;
+        os.sendPointColor = false;
+        info_.outputSettings = os;
+    }
+
+    void close_device() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!opened_ || !sdk_) return;
+        try { sdk_->Close(info_); } catch (...) {}
+        opened_ = false;
+    }
+
     Result<void> load_calibration() {
         Calibration cal;
         cal.calibration_id = source_id_ + "-live-cal";
         const bool aligned_rgb = info_.camParam.depthType == DEPTH_MAP_ALIGN_RGB;
-        auto add = [&](gen3d::CAMERA_POSITION pos, const Id& id, const Id& frame, int w, int h) -> Result<void> {
+        const bool align_camera = info_.camParam.depthType == DEPTH_MAP_ALIGN_CAMERA;
+        auto add = [&](gen3d::CAMERA_POSITION pos, const Id& id, const Id& frame, int w,
+                       int h) -> Result<void> {
             std::vector<double> k;
             const int ret = sdk_->Get3DCameraIntrinsic(info_, pos, k);
-            if (ret != AC_OK || k.size() < 9) return sdk_error("Get3DCameraIntrinsic", ret);
+            if (ret != AC_OK || k.size() < 9)
+                return sdk_error(Status::CAPTURE_FAILED, "Get3DCameraIntrinsic", ret);
             CameraModel model;
             model.id = id;
             model.frame_id = frame;
@@ -266,28 +311,35 @@ private:
             cal.intrinsics.push_back(model);
             return {};
         };
+        const int depth_w = align_camera ? info_.camParam.irWidth : info_.camParam.textureWidth;
+        const int depth_h = align_camera ? info_.camParam.irHeight : info_.camParam.textureHeight;
         auto depth = add(aligned_rgb ? gen3d::CAM_RGB : gen3d::CAM_LEFT, "live-depth",
-                         source_id_ + (aligned_rgb ? "/rgb" : "/depth"),
-                         aligned_rgb ? info_.camParam.textureWidth : info_.camParam.irWidth,
-                         aligned_rgb ? info_.camParam.textureHeight : info_.camParam.irHeight);
+                         source_id_ + (aligned_rgb ? "/rgb" : "/depth"), depth_w, depth_h);
         if (!depth) {
             calibration_.reset();
             return {};
         }
         if (rgb_ok_) {
-            add(gen3d::CAM_RGB, "live-rgb", source_id_ + "/rgb", info_.camParam.textureWidth,
-                info_.camParam.textureHeight);
-            std::vector<double> matrix;
-            if (sdk_->Get3DCameraExtrinsic(info_, gen3d::POINT_TO_CAM_RGB, matrix) == AC_OK &&
-                matrix.size() >= 16) {
-                RigidTransform transform;
-                transform.from_frame = source_id_ + (aligned_rgb ? "/rgb" : "/depth");
-                transform.to_frame = source_id_ + "/rgb";
-                for (int i = 0; i < 16; ++i) transform.matrix[static_cast<size_t>(i)] = matrix[static_cast<size_t>(i)];
-                transform.matrix[3] *= 0.001;
-                transform.matrix[7] *= 0.001;
-                transform.matrix[11] *= 0.001;
-                cal.extrinsics.push_back(transform);
+            auto rgb = add(gen3d::CAM_RGB, "live-rgb", source_id_ + "/rgb",
+                           info_.camParam.textureWidth, info_.camParam.textureHeight);
+            if (!rgb) {
+                // Keep depth intrinsics; RGB remains optional.
+            } else {
+                std::vector<double> matrix;
+                if (sdk_->Get3DCameraExtrinsic(info_, gen3d::POINT_TO_CAM_RGB, matrix) == AC_OK &&
+                    matrix.size() >= 16) {
+                    RigidTransform transform;
+                    transform.from_frame = source_id_ + (aligned_rgb ? "/rgb" : "/depth");
+                    transform.to_frame = source_id_ + "/rgb";
+                    for (int i = 0; i < 16; ++i)
+                        transform.matrix[static_cast<size_t>(i)] = matrix[static_cast<size_t>(i)];
+                    // Vendor extrinsic translation is millimetres (verified JSON contract).
+                    transform.matrix[3] *= 0.001;
+                    transform.matrix[7] *= 0.001;
+                    transform.matrix[11] *= 0.001;
+                    auto ok = validate_rigid(transform);
+                    if (ok) cal.extrinsics.push_back(transform);
+                }
             }
         }
         calibration_ = std::move(cal);
@@ -306,14 +358,24 @@ private:
 };
 
 Result<std::vector<gen3d::CameraInfo>> discover_infos(uint32_t timeout_ms) {
+    std::lock_guard<std::mutex> discover_lock(g_discover_mu);
     gen3d::Camera* sdk = acquire_sdk();
     if (!sdk) return fail(Status::CAPTURE_FAILED, "CreateCamera failed");
     std::vector<gen3d::CameraInfo> infos;
-    const int ret = sdk->DiscoverCameras(infos, timeout_ms);
+    int ret = AC_OK;
+    try {
+        ret = sdk->DiscoverCameras(infos, timeout_ms);
+    } catch (const std::exception& ex) {
+        release_sdk();
+        return fail(Status::CAPTURE_FAILED, std::string("DiscoverCameras threw: ") + ex.what());
+    } catch (...) {
+        release_sdk();
+        return fail(Status::CAPTURE_FAILED, "DiscoverCameras threw an unknown exception");
+    }
     release_sdk();
     if (ret != AC_OK && infos.empty()) {
-        // An empty discovery is a successful scan with no device.
-        if (ret != AC_OK) return std::vector<gen3d::CameraInfo>{};
+        // Empty discovery remains a successful scan with no device.
+        return std::vector<gen3d::CameraInfo>{};
     }
     return infos;
 }
@@ -341,9 +403,7 @@ Result<SourcePtr> open_live(const std::string& serial) {
         if (!sdk) return fail(Status::CAPTURE_FAILED, "CreateCamera failed");
         auto source = std::make_unique<LiveSource>(sdk, info);
         auto opened = source->open_device();
-        if (!opened) {
-            return opened.error();
-        }
+        if (!opened) return opened.error();
         return SourcePtr(std::move(source));
     }
     return fail(Status::NOT_FOUND, "live camera was not found");

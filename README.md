@@ -40,7 +40,7 @@ python ros2/spatial_node.py --kind MOCK --locator rgbd --profile visual
 
 ## 边界
 
-- LIVE 适配器会打开指定序列号的相机并设置软件触发。测试不会调用它。
+- LIVE 适配器移植自 `libainstecmono` 已验证路径（`Open` → `TriggerMode=SoftTrigger`，每次 `Capture()` 一次软触发；`OutputSettings` 按 profile 重置；深度/点云毫米在边界转米；外参平移毫米转米）。`Session.stop` 不关设备，析构才 `Close`。测试默认不调用 LIVE，不会打开相机。
 - 旧 `.acam` v1 按毫米读入，在适配器边界转换为米。缺少的标定、时间映射和外参保持未知。
 - 厂商头文件未暴露 IMU 接口，LIVE 源的 IMU 能力记为 `CAPABILITY_UNKNOWN`。
 - 不做 SLAM / 定位 / 场景重建 / 动态跟踪 / 运动规划；Robot / World 变换由外部提供。

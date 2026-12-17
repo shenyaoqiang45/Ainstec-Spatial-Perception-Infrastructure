@@ -413,6 +413,17 @@ int main() {
         expect(data[1] == 1.0f, "F06 retained value");
     }
 
+#ifdef AINSTEC_WITH_CAMSDK
+    {
+        // LIVE adapter is linked. Discovery may scan the network, but this
+        // missing serial must not Open a camera or fire the laser.
+        SourceRef missing{SourceKind::LIVE, "__no_such_ainstec_serial__"};
+        auto session = open_session(missing);
+        expect(!session && session.error().code == Status::NOT_FOUND,
+               "LIVE missing serial fails without opening a device");
+    }
+#endif
+
     if (g_fails) {
         std::cerr << g_fails << " checks failed\n";
         return 1;
