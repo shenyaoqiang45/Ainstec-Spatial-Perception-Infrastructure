@@ -37,16 +37,58 @@ def test_fixture_mask_and_readonly_view():
     assert float(data[0, 0]) == pytest.approx(1.0)
 
 
-def test_latest_does_not_advance_and_geometry_is_unsupported():
-    session = open_started("rgbd", "visual")
+def test_latest_does_not_advance_and_geometry_works():
+    session = open_started("fixture-a", "depth-only")
     frame = session.capture(1000)
     latest = session.get_latest_frame()
     assert latest.snapshot_id == frame.snapshot_id
     query = spatial.GeometryQuery()
     query.frame_id = frame.get_depth()["frame_id"]
+    scene = spatial.get_scene_geometry(frame, query)
+    assert scene.meta.snapshot_id == frame.snapshot_id
+    assert len(scene.planes) == 0
+    assert len(scene.obstacles) == 1
+
+    grid = spatial.GridSpec()
+    grid.frame_id = "a/depth"
+    grid.origin_m = [-0.125, -0.125, 0.0]
+    grid.size_xyz = [1, 1, 6]
+    grid.resolution_m = 0.25
+    free = spatial.get_free_space(frame, grid, spatial.GeometryInput.DEPTH)
+    assert list(free.cells) == [0, 1, 1, 1, 2, 0]
+
+    config = spatial.MapConfig()
+    config.grid = grid
+    config.input = spatial.GeometryInput.DEPTH
+    config.window_frames = 1
+    config.reference = spatial.MapReference.FIXED_CAMERA
+    local_map = spatial.create_local_map(config)
+    snap = local_map.integrate(frame)
+    assert snap.version == 1
+    assert list(snap.cells) == [0, 1, 1, 1, 2, 0]
+    session.close()
+
+
+def test_missing_transform_rejects_map_fusion():
+    grid = spatial.GridSpec()
+    grid.frame_id = "world"
+    grid.origin_m = [-0.125, -0.125, 0.0]
+    grid.size_xyz = [1, 1, 6]
+    grid.resolution_m = 0.25
+    config = spatial.MapConfig()
+    config.grid = grid
+    config.input = spatial.GeometryInput.DEPTH
+    config.window_frames = 1
+    config.reference = spatial.MapReference.EXTERNAL
+    local_map = spatial.create_local_map(config)
+    session = open_started("fixture-a", "depth-only")
+    frame = session.capture(1000)
     with pytest.raises(spatial.SpatialError) as caught:
-        spatial.get_scene_geometry(frame, query)
-    assert caught.value.code == spatial.Status.UNSUPPORTED
+        local_map.integrate(frame)
+    assert caught.value.code == spatial.Status.TRANSFORM_UNAVAILABLE
+    with pytest.raises(spatial.SpatialError) as caught:
+        local_map.get_spatial_map()
+    assert caught.value.code == spatial.Status.NOT_READY
     session.close()
 
 

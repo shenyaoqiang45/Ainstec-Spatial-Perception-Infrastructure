@@ -1,7 +1,7 @@
 """Read-only MCP stdio adapter over the Spatial API.
 
 The server never opens a live camera unless the caller explicitly passes a
-LIVE locator. Geometry and map tools report UNSUPPORTED in this release.
+LIVE locator. Geometry and map tools query the same core Spatial API.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import ainstec_spatial as spatial
 
 SESSION = None
 LAST_FRAME = None
+LOCAL_MAP = None
 
 
 def _status(exc: spatial.SpatialError) -> dict[str, Any]:
@@ -56,6 +57,10 @@ def _frame_summary(frame: spatial.SpatialFrame) -> dict[str, Any]:
     }
 
 
+def _cells(values) -> list[int]:
+    return [int(v) for v in list(values)]
+
+
 TOOLS = [
     {
         "name": "spatial_discover",
@@ -79,7 +84,7 @@ TOOLS = [
     },
     {
         "name": "spatial_capabilities",
-        "description": "Return the open session capabilities, including unsupported P1 features.",
+        "description": "Return the open session capabilities, including P1 feature support.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -119,7 +124,55 @@ TOOLS = [
     },
     {
         "name": "spatial_scene_geometry",
-        "description": "P1 scene geometry. Interface only; returns UNSUPPORTED.",
+        "description": "Read-only scene geometry for the latest snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "frame_id": {"type": "string"},
+                "input": {"type": "string", "enum": ["DEPTH", "POINTS"]},
+            },
+        },
+    },
+    {
+        "name": "spatial_free_space",
+        "description": "Read-only three-state free-space grid for the latest snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["frame_id", "origin_m", "size_xyz", "resolution_m"],
+            "properties": {
+                "frame_id": {"type": "string"},
+                "origin_m": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "size_xyz": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+                "resolution_m": {"type": "number"},
+                "input": {"type": "string", "enum": ["DEPTH", "POINTS"]},
+            },
+        },
+    },
+    {
+        "name": "spatial_create_local_map",
+        "description": "Create a bounded three-state local map. Read-only agent tool; integrate is explicit.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["frame_id", "origin_m", "size_xyz", "resolution_m"],
+            "properties": {
+                "frame_id": {"type": "string"},
+                "origin_m": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "size_xyz": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+                "resolution_m": {"type": "number"},
+                "window_frames": {"type": "integer"},
+                "input": {"type": "string", "enum": ["DEPTH", "POINTS"]},
+                "reference": {"type": "string", "enum": ["FIXED_CAMERA", "EXTERNAL"]},
+            },
+        },
+    },
+    {
+        "name": "spatial_integrate_local_map",
+        "description": "Integrate the latest snapshot into the local map and return the committed version.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "spatial_get_local_map",
+        "description": "Read the last committed local-map snapshot without capturing.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -133,8 +186,17 @@ def _kind(name: str) -> spatial.SourceKind:
     }[name]
 
 
+def _grid_from_args(args: dict[str, Any]) -> spatial.GridSpec:
+    grid = spatial.GridSpec()
+    grid.frame_id = args["frame_id"]
+    grid.origin_m = [float(v) for v in args["origin_m"]]
+    grid.size_xyz = [int(v) for v in args["size_xyz"]]
+    grid.resolution_m = float(args["resolution_m"])
+    return grid
+
+
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-    global SESSION, LAST_FRAME
+    global SESSION, LAST_FRAME, LOCAL_MAP
     if name == "spatial_discover":
         kind = _kind(args.get("kind", "MOCK"))
         sources = spatial.discover_sources(kind, 200)
@@ -152,6 +214,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ref.locator = args["locator"]
         SESSION = spatial.open_session(ref)
         LAST_FRAME = None
+        LOCAL_MAP = None
         caps = SESSION.get_capabilities()
         return {"source_id": caps.source_id, "build_id": caps.build_id}
     if SESSION is None and name != "spatial_close":
@@ -194,14 +257,87 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             SESSION.close()
         SESSION = None
         LAST_FRAME = None
+        LOCAL_MAP = None
         return {"closed": True}
     if name == "spatial_scene_geometry":
         if LAST_FRAME is None:
             LAST_FRAME = SESSION.get_latest_frame()
         query = spatial.GeometryQuery()
-        query.frame_id = LAST_FRAME.get_depth()["frame_id"]
-        spatial.get_scene_geometry(LAST_FRAME, query)
-        return {}
+        query.frame_id = args.get("frame_id") or LAST_FRAME.get_depth()["frame_id"]
+        query.input = (
+            spatial.GeometryInput.POINTS if args.get("input") == "POINTS" else spatial.GeometryInput.DEPTH
+        )
+        scene = spatial.get_scene_geometry(LAST_FRAME, query)
+        return {
+            "snapshot_id": scene.meta.snapshot_id,
+            "method_id": scene.meta.method_id,
+            "plane_count": len(scene.planes),
+            "obstacle_count": len(scene.obstacles),
+            "planes": [
+                {
+                    "normal": list(plane.normal),
+                    "offset_m": plane.offset_m,
+                    "residual_rms_m": plane.residual_rms_m,
+                }
+                for plane in scene.planes
+            ],
+            "obstacles": [
+                {"min_m": list(item.bounds.min_m), "max_m": list(item.bounds.max_m)}
+                for item in scene.obstacles
+            ],
+        }
+    if name == "spatial_free_space":
+        if LAST_FRAME is None:
+            LAST_FRAME = SESSION.get_latest_frame()
+        grid = _grid_from_args(args)
+        input_kind = (
+            spatial.GeometryInput.POINTS if args.get("input") == "POINTS" else spatial.GeometryInput.DEPTH
+        )
+        free = spatial.get_free_space(LAST_FRAME, grid, input_kind)
+        return {
+            "snapshot_id": free.meta.snapshot_id,
+            "method_id": free.meta.method_id,
+            "cells": _cells(free.cells),
+            "flags": list(free.meta.flags),
+        }
+    if name == "spatial_create_local_map":
+        config = spatial.MapConfig()
+        config.grid = _grid_from_args(args)
+        config.input = (
+            spatial.GeometryInput.POINTS if args.get("input") == "POINTS" else spatial.GeometryInput.DEPTH
+        )
+        config.window_frames = int(args.get("window_frames", 1))
+        config.reference = (
+            spatial.MapReference.EXTERNAL
+            if args.get("reference") == "EXTERNAL"
+            else spatial.MapReference.FIXED_CAMERA
+        )
+        LOCAL_MAP = spatial.create_local_map(config)
+        return {"created": True, "window_frames": config.window_frames, "reference": config.reference.name}
+    if name == "spatial_integrate_local_map":
+        if LOCAL_MAP is None:
+            raise spatial.SpatialError("no local map is open")
+        if LAST_FRAME is None:
+            LAST_FRAME = SESSION.get_latest_frame()
+        snap = LOCAL_MAP.integrate(LAST_FRAME)
+        return {
+            "map_id": snap.map_id,
+            "version": str(snap.version),
+            "cells": _cells(snap.cells),
+            "snapshot_ids": list(snap.snapshot_ids),
+            "method_id": snap.method_id,
+        }
+    if name == "spatial_get_local_map":
+        if LOCAL_MAP is None:
+            raise spatial.SpatialError("no local map is open")
+        snap = LOCAL_MAP.get_spatial_map()
+        return {
+            "map_id": snap.map_id,
+            "version": str(snap.version),
+            "cells": _cells(snap.cells),
+            "snapshot_ids": list(snap.snapshot_ids),
+            "method_id": snap.method_id,
+        }
     raise ValueError(f"unknown tool {name}")
 
 

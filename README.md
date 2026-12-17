@@ -1,6 +1,6 @@
 # Ainstec Spatial Perception Infrastructure
 
-从零搭建的空间感知 SDK。P0 提供统一的 SpatialFrame、会话、Mock、`.acam` 回放和可选真机适配；P1 场景几何与局部地图只定义接口，调用返回 `UNSUPPORTED`；P2 提供 MCP 与 ROS 2 适配。
+从零搭建的空间感知 SDK。P0 提供统一的 SpatialFrame、会话、Mock、`.acam` 回放和可选真机适配；P1 提供场景几何与有界三态局部地图；P2 提供 MCP 与 ROS 2 适配，统一只读空间查询。
 
 核心不依赖 ROS、MCP 或厂商 SDK。默认验证只使用 Mock 和回放，不会打开相机、改曝光或启动激光。
 
@@ -32,9 +32,16 @@ python ros2/spatial_node.py --kind MOCK --locator rgbd --profile visual
 
 单位为米和弧度。深度是光学坐标系的 +Z，不是欧氏距离。`frame_id` 是坐标系。查询一帧不会再次取图。
 
+## 验收状态（离线）
+
+- P0：Mock / 回放下跨来源身份、单位、时间、标定一致性由 `test_spatial` 覆盖。**实机可靠性验收未完成**（默认验证不打开相机）。
+- P1：`get_free_space` / `LocalMap` 共享观测判定；无效深度不判空；缺变换拒绝融合；§7.3 向量可复核。
+- P2：MCP 暴露只读空间查询与地图工具。移除外围适配（不编译/不运行 ROS、MCP）后，核心 C++ 测试仍通过。
+
 ## 边界
 
-- `get_scene_geometry`、`get_planes`、`get_obstacles`、`get_free_space`、`create_local_map` 目前只返回 `UNSUPPORTED`。
 - LIVE 适配器会打开指定序列号的相机并设置软件触发。测试不会调用它。
 - 旧 `.acam` v1 按毫米读入，在适配器边界转换为米。缺少的标定、时间映射和外参保持未知。
 - 厂商头文件未暴露 IMU 接口，LIVE 源的 IMU 能力记为 `CAPABILITY_UNKNOWN`。
+- 不做 SLAM / 定位 / 场景重建 / 动态跟踪 / 运动规划；Robot / World 变换由外部提供。
+- 性能与首发机型场景预算未定，不宣称时延或精度达标。

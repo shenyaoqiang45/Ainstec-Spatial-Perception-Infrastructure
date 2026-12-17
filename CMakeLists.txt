@@ -22,7 +22,7 @@ set(AINSTEC_CORE_SOURCES
     src/validate.cpp
     src/frame.cpp
     src/runtime.cpp
-    src/geometry_stub.cpp
+    src/geometry.cpp
     src/providers/mock.cpp
     src/providers/acam.cpp
 )

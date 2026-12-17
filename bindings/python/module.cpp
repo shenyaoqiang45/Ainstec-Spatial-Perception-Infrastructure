@@ -176,6 +176,13 @@ PYBIND11_MODULE(ainstec_spatial, m) {
     py::enum_<GeometryInput>(m, "GeometryInput")
         .value("DEPTH", GeometryInput::DEPTH)
         .value("POINTS", GeometryInput::POINTS);
+    py::enum_<MapReference>(m, "MapReference")
+        .value("FIXED_CAMERA", MapReference::FIXED_CAMERA)
+        .value("EXTERNAL", MapReference::EXTERNAL);
+    py::enum_<Cell>(m, "Cell")
+        .value("UNKNOWN", Cell::UNKNOWN)
+        .value("FREE", Cell::FREE)
+        .value("OCCUPIED", Cell::OCCUPIED);
 
     py::class_<Version>(m, "Version")
         .def(py::init<>())
@@ -279,7 +286,8 @@ PYBIND11_MODULE(ainstec_spatial, m) {
     py::class_<GeometryQuery>(m, "GeometryQuery")
         .def(py::init<>())
         .def_readwrite("input", &GeometryQuery::input)
-        .def_readwrite("frame_id", &GeometryQuery::frame_id);
+        .def_readwrite("frame_id", &GeometryQuery::frame_id)
+        .def_readwrite("context", &GeometryQuery::context);
     py::class_<GridSpec>(m, "GridSpec")
         .def(py::init<>())
         .def_readwrite("frame_id", &GridSpec::frame_id)
@@ -372,6 +380,56 @@ PYBIND11_MODULE(ainstec_spatial, m) {
     }, py::arg("source"), py::arg("api_version") = Version{});
     m.def("host_now", &host_now);
     m.def("sdk_build_id", &sdk_build_id);
+    py::class_<ResultMeta>(m, "ResultMeta")
+        .def_readonly("snapshot_id", &ResultMeta::snapshot_id)
+        .def_readonly("frame_id", &ResultMeta::frame_id)
+        .def_readonly("method_id", &ResultMeta::method_id)
+        .def_readonly("flags", &ResultMeta::flags);
+    py::class_<PlaneGeometry>(m, "PlaneGeometry")
+        .def_readonly("normal", &PlaneGeometry::normal)
+        .def_readonly("offset_m", &PlaneGeometry::offset_m)
+        .def_readonly("residual_rms_m", &PlaneGeometry::residual_rms_m);
+    py::class_<AABB>(m, "AABB")
+        .def_readonly("min_m", &AABB::min_m)
+        .def_readonly("max_m", &AABB::max_m);
+    py::class_<ObstacleGeometry>(m, "ObstacleGeometry")
+        .def_readonly("bounds", &ObstacleGeometry::bounds);
+    py::class_<SceneGeometry>(m, "SceneGeometry")
+        .def_readonly("meta", &SceneGeometry::meta)
+        .def_readonly("planes", &SceneGeometry::planes)
+        .def_readonly("obstacles", &SceneGeometry::obstacles);
+    py::class_<ObservationGrid>(m, "ObservationGrid")
+        .def_readonly("meta", &ObservationGrid::meta)
+        .def_readonly("grid", &ObservationGrid::grid)
+        .def_property_readonly("cells", [](const ObservationGrid& g) {
+            return py::array_t<uint8_t>({static_cast<py::ssize_t>(g.cells.size())},
+                                        {sizeof(uint8_t)},
+                                        g.cells.data(),
+                                        py::cast(g));
+        });
+    py::class_<MapSnapshot>(m, "MapSnapshot")
+        .def_readonly("map_id", &MapSnapshot::map_id)
+        .def_readonly("version", &MapSnapshot::version)
+        .def_readonly("grid", &MapSnapshot::grid)
+        .def_readonly("source_id", &MapSnapshot::source_id)
+        .def_readonly("stream_epoch", &MapSnapshot::stream_epoch)
+        .def_readonly("snapshot_ids", &MapSnapshot::snapshot_ids)
+        .def_readonly("method_id", &MapSnapshot::method_id)
+        .def_property_readonly("cells", [](const MapSnapshot& s) {
+            return py::array_t<uint8_t>({static_cast<py::ssize_t>(s.cells.size())},
+                                        {sizeof(uint8_t)},
+                                        s.cells.data(),
+                                        py::cast(s));
+        });
+    py::class_<LocalMap>(m, "LocalMap")
+        .def("integrate",
+             [](LocalMap& map, const SpatialFrame& frame,
+                const std::optional<TransformContext>& context) {
+                 return unwrap(map.integrate(frame, context));
+             },
+             py::arg("frame"), py::arg("context") = std::nullopt)
+        .def("get_spatial_map", [](const LocalMap& map) { return unwrap(map.get_spatial_map()); });
+
     m.def("get_scene_geometry", [](const SpatialFrame& frame, const GeometryQuery& query) {
         return unwrap(get_scene_geometry(frame, query));
     });
@@ -381,13 +439,18 @@ PYBIND11_MODULE(ainstec_spatial, m) {
     m.def("get_obstacles", [](const SpatialFrame& frame, const GeometryQuery& query) {
         return unwrap(get_obstacles(frame, query));
     });
-    m.def("get_free_space", [](const SpatialFrame& frame, const GridSpec& grid, GeometryInput input) {
-        return unwrap(get_free_space(frame, grid, input));
-    });
+    m.def("get_free_space",
+          [](const SpatialFrame& frame, const GridSpec& grid, GeometryInput input,
+             const std::optional<TransformContext>& context) {
+              return unwrap(get_free_space(frame, grid, input, context));
+          },
+          py::arg("frame"), py::arg("grid"), py::arg("input"),
+          py::arg("context") = std::nullopt);
     m.def("create_local_map", [](const MapConfig& config) { return unwrap(create_local_map(config)); });
     py::class_<MapConfig>(m, "MapConfig")
         .def(py::init<>())
         .def_readwrite("grid", &MapConfig::grid)
         .def_readwrite("input", &MapConfig::input)
-        .def_readwrite("window_frames", &MapConfig::window_frames);
+        .def_readwrite("window_frames", &MapConfig::window_frames)
+        .def_readwrite("reference", &MapConfig::reference);
 }

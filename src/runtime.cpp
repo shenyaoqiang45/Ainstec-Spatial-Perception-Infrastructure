@@ -672,7 +672,9 @@ Result<Session> open_session(const SourceRef& source, Version api_version) {
     capabilities.api_version = sdk_api_version();
     capabilities.schema_version = sdk_schema_version();
     capabilities.build_id = sdk_build_id();
-    capabilities.features = Features{};
+    capabilities.features.scene_geometry = Support::SUPPORTED;
+    capabilities.features.free_space = Support::SUPPORTED;
+    capabilities.features.local_map = Support::SUPPORTED;
     auto impl = std::make_shared<SessionImpl>(std::move(opened.value()), std::move(capabilities));
     return Session(std::static_pointer_cast<void>(impl));
 }

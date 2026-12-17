@@ -4,8 +4,8 @@
 
 namespace ainstec::spatial {
 
-// P1 types and entry points only. No plane, obstacle, free-space or map
-// algorithm is implemented in this release. Every call returns UNSUPPORTED.
+// P1 scene geometry and bounded three-state local maps.
+// Invalid depth never proves free space. Missing transforms reject fusion.
 
 enum class GeometryInput { DEPTH, POINTS };
 enum class MapReference { FIXED_CAMERA, EXTERNAL };
@@ -99,9 +99,14 @@ struct MapSnapshot {
 class LocalMap {
 public:
     LocalMap() = default;
+    explicit LocalMap(std::shared_ptr<void> impl);
     Result<MapSnapshot> integrate(const SpatialFrame& frame,
                                   const std::optional<TransformContext>& context = std::nullopt);
     Result<MapSnapshot> get_spatial_map() const;
+    bool valid() const noexcept { return static_cast<bool>(impl_); }
+
+private:
+    std::shared_ptr<void> impl_;
 };
 
 Result<SceneGeometry> get_scene_geometry(const SpatialFrame& frame, const GeometryQuery& query);

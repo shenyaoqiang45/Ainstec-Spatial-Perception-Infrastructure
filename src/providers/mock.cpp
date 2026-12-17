@@ -27,6 +27,7 @@ struct MockSpec {
 const std::vector<MockSpec>& catalog() {
     static const std::vector<MockSpec> items = {
         {"fixture-a", "fixture-a", "Fixture A depth", false, false, true, Fault::NONE},
+        {"fixture-endpoint", "fixture-endpoint", "Fixture endpoint-only depth", false, false, true, Fault::NONE},
         {"rgbd", "mock-rgbd-0", "Mock RGB-D", true, false, false, Fault::NONE},
         {"rgbd-imu", "mock-imu-0", "Mock RGB-D with IMU", true, true, false, Fault::NONE},
         {"fault-empty", "mock-empty", "Mock empty frame", false, false, false, Fault::EMPTY},
@@ -78,6 +79,9 @@ public:
         caps.streams["ir"] = spec_.fixture ? Support::UNSUPPORTED : Support::SUPPORTED;
         caps.streams["normals"] = Support::UNSUPPORTED;
         caps.streams["imu"] = spec_.imu ? Support::SUPPORTED : Support::UNSUPPORTED;
+        caps.features.scene_geometry = Support::SUPPORTED;
+        caps.features.free_space = Support::SUPPORTED;
+        caps.features.local_map = Support::SUPPORTED;
         if (spec_.imu) {
             caps.imu.gyroscope = Support::SUPPORTED;
             caps.imu.accelerometer = Support::SUPPORTED;
@@ -245,8 +249,12 @@ private:
             plane.valid_mask = std::vector<uint8_t>{1, 0};
             plane.intrinsics_id = "k-d";
             plane.alignment = Alignment::NATIVE;
-            plane.ray_model = RayModel::VERIFIED;
-            plane.free_from_m = 0.25;
+            if (spec_.locator == "fixture-endpoint") {
+                plane.ray_model = RayModel::ENDPOINT_ONLY;
+            } else {
+                plane.ray_model = RayModel::VERIFIED;
+                plane.free_from_m = 0.25;
+            }
             return plane;
         }
         plane.frame_id = spec_.source_id + "/depth";
