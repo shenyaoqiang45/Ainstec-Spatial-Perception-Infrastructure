@@ -6,13 +6,15 @@ LIVE locator. Geometry and map tools query the same core Spatial API.
 spatial_get_depth returns viewable depth (and RGB when the *camera* has RGB)
 as MCP image content plus metadata for multimodal clients (GPT/Grok):
 
-- Ainstec camera with RGB capability: always returns RGBD with depth aligned
-  to RGB (switches to an RGBD/TO_RGB profile if needed). If the device depth
-  map is not RGB-aligned (e.g. DEPTH_MAP_ALIGN_CAMERA / TO_IR), the tool fails
-  instead of claiming alignment.
+- Ainstec camera with RGB capability: always returns RGBD with depth on the RGB
+  grid (switches to an RGBD profile if needed). If the device depth is already
+  TO_RGB, it is returned as-is; if it is IR/mono-aligned, depth is reprojected
+  onto the RGB grid using point cloud or depth+intrinsics plus depth→RGB
+  extrinsics. Missing calibration inputs fail with an explicit error.
 - Camera without RGB: depth only, aligned to the mono depth/IR camera.
 
-Alignment claims come from the SDK Alignment enum, not from matching sizes.
+Aligned-to-RGB claims require SDK TO_RGB or a completed reprojection — never
+size matching alone, and never a mere relabel.
 spatial_capture / spatial_latest still return bounded summaries only.
 """
 
@@ -139,22 +141,25 @@ def _profile_stream_names(profile: Any) -> set[str]:
     return names
 
 
-def _pick_rgbd_to_rgb_profile(caps: Any) -> str | None:
-    """Prefer a profile that includes RGB+depth and declares TO_RGB alignment."""
-    fallback = None
+def _pick_rgbd_profile(caps: Any) -> str | None:
+    """Pick a profile with RGB+depth. Prefer TO_RGB; else prefer one that also has points."""
+    to_rgb = None
+    with_points = None
+    any_rgbd = None
     for profile in caps.profiles:
         names = _profile_stream_names(profile)
         if "rgb" not in names or "depth" not in names:
             continue
-        align = _enum_name(getattr(profile, "depth_alignment", None))
-        if align == "TO_RGB":
-            return profile.profile_id
-        if fallback is None:
-            fallback = profile.profile_id
-    return fallback
+        if any_rgbd is None:
+            any_rgbd = profile.profile_id
+        if "points" in names and with_points is None:
+            with_points = profile.profile_id
+        if _enum_name(getattr(profile, "depth_alignment", None)) == "TO_RGB" and to_rgb is None:
+            to_rgb = profile.profile_id
+    return to_rgb or with_points or any_rgbd
 
 
-def _ensure_frame_for_depth(args: dict[str, Any]) -> Any:
+def _ensure_frame_for_depth(args: dict[str, Any]) -> tuple[Any, bool]:
     """Capture a frame suitable for spatial_get_depth based on camera RGB capability."""
     global SESSION, LAST_FRAME, CURRENT_PROFILE_ID
     assert SESSION is not None
@@ -163,7 +168,7 @@ def _ensure_frame_for_depth(args: dict[str, Any]) -> Any:
     source = args.get("source", "latest")
 
     if _camera_has_rgb(caps):
-        profile_id = _pick_rgbd_to_rgb_profile(caps)
+        profile_id = _pick_rgbd_profile(caps)
         if profile_id is None:
             raise DepthDeliveryError(
                 {
@@ -182,7 +187,6 @@ def _ensure_frame_for_depth(args: dict[str, Any]) -> Any:
         LAST_FRAME = SESSION.capture(timeout_ms)
         return LAST_FRAME, True
 
-    # Mono camera: keep current profile; capture if needed.
     if source == "capture" or LAST_FRAME is None:
         LAST_FRAME = SESSION.capture(timeout_ms)
     elif source == "latest":
@@ -190,7 +194,6 @@ def _ensure_frame_for_depth(args: dict[str, Any]) -> Any:
     else:
         raise ValueError(f"unknown source {source}")
     return LAST_FRAME, False
-
 
 
 def _depth_arrays(plane: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
@@ -210,7 +213,6 @@ def _metric_png(data: np.ndarray, valid: np.ndarray) -> Image.Image:
     scaled = np.rint(data * 1000.0)
     scaled = np.clip(scaled, 0, METRIC_PNG_MAX_MM)
     mm[valid] = scaled[valid].astype(np.uint16)
-    # Pillow rejects fromarray(..., mode="I;16"); plain fromarray keeps uint16 as I;16.
     return Image.fromarray(mm)
 
 
@@ -235,79 +237,254 @@ def _rgb_png(plane: dict[str, Any]) -> Image.Image:
     return Image.fromarray(array, mode="RGB")
 
 
+def _find_camera_model(cal: Any, *, frame_id: str | None = None, intrinsics_id: str | None = None) -> Any | None:
+    for model in cal.intrinsics:
+        if intrinsics_id and model.id == intrinsics_id:
+            return model
+    for model in cal.intrinsics:
+        if frame_id and model.frame_id == frame_id:
+            return model
+    return None
 
-def _alignment_block(
-    *,
-    camera_has_rgb: bool,
-    depth: dict[str, Any],
-    rgb: dict[str, Any] | None,
-    depth_h: int,
-    depth_w: int,
-) -> dict[str, Any]:
-    """Build alignment metadata. mode=rgbd_to_rgb only when SDK says TO_RGB."""
-    depth_alignment = _enum_name(depth.get("alignment"))
-    # Alignment evidence is the SDK enum (and matching RGB frame_id when TO_RGB).
-    # Matching width/height alone is NOT sufficient (see SPATIAL_FRAME_V1.md).
-    if camera_has_rgb:
-        if rgb is None:
+
+def _rigid_matrix(transform: Any) -> np.ndarray:
+    """Row-major 4x4 [[R|t],[0 0 0 1]] from Spatial RigidTransform.matrix."""
+    values = [float(v) for v in list(transform.matrix)]
+    if len(values) != 16:
+        raise ValueError("rigid transform must have 16 elements")
+    return np.asarray(values, dtype=np.float64).reshape(4, 4)
+
+
+def _apply_rigid(points: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    rotation = matrix[:3, :3]
+    translation = matrix[:3, 3]
+    return (points @ rotation.T) + translation
+
+
+def _unproject_depth(depth: dict[str, Any], model: Any) -> np.ndarray:
+    data, valid = _depth_arrays(depth)
+    vs, us = np.where(valid)
+    z = data[valid].astype(np.float64)
+    x = (us.astype(np.float64) - float(model.cx)) * z / float(model.fx)
+    y = (vs.astype(np.float64) - float(model.cy)) * z / float(model.fy)
+    return np.column_stack([x, y, z])
+
+
+def _points_in_frame(frame: spatial.SpatialFrame, depth: dict[str, Any], cal: Any) -> tuple[np.ndarray, str, str]:
+    """Return (Nx3 points metres, source_frame_id, method)."""
+    try:
+        plane = frame.get_pointcloud()
+        points = np.asarray(plane["data"], dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 3:
+            raise ValueError("point cloud is not Nx3")
+        mask = plane.get("valid_mask")
+        if mask is not None:
+            points = points[np.asarray(mask).astype(bool)]
+        points = points[np.isfinite(points).all(axis=1) & (points[:, 2] > 0)]
+        if points.shape[0] == 0:
             raise DepthDeliveryError(
                 {
-                    "code": "RGB_MISSING",
-                    "message": "Camera has RGB capability but the RGBD frame has no RGB plane.",
+                    "code": "NO_VALID_POINTS",
+                    "message": "Point cloud has no valid points to reproject onto RGB.",
                     "camera_has_rgb": True,
-                    "depth_alignment": depth_alignment,
-                    "depth_frame_id": depth["frame_id"],
                 }
             )
-        rgb_h, rgb_w = int(rgb["shape"][0]), int(rgb["shape"][1])
-        sdk_aligned = depth_alignment == "TO_RGB" and depth["frame_id"] == rgb["frame_id"]
-        if not sdk_aligned:
+        return points, str(plane["frame_id"]), "pointcloud"
+    except spatial.SpatialError:
+        pass
+
+    depth_model = _find_camera_model(
+        cal, frame_id=depth["frame_id"], intrinsics_id=depth.get("intrinsics_id")
+    )
+    if depth_model is None:
+        raise DepthDeliveryError(
+            {
+                "code": "REPROJECT_INPUTS_MISSING",
+                "message": (
+                    "Camera has RGB but depth is not RGB-aligned. Need a point cloud or "
+                    "depth intrinsics to unproject, plus depth->RGB extrinsics and RGB intrinsics."
+                ),
+                "camera_has_rgb": True,
+                "missing": ["pointcloud", "depth_intrinsics"],
+                "depth_frame_id": depth["frame_id"],
+                "depth_alignment": _enum_name(depth.get("alignment")),
+            }
+        )
+    points = _unproject_depth(depth, depth_model)
+    if points.shape[0] == 0:
+        raise DepthDeliveryError(
+            {
+                "code": "NO_VALID_DEPTH",
+                "message": "No valid depth pixels to unproject onto RGB.",
+                "camera_has_rgb": True,
+            }
+        )
+    return points, str(depth["frame_id"]), "depth_unproject"
+
+
+def _project_points_to_depth(points_rgb: np.ndarray, model: Any, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Z-buffer project points (in RGB frame) onto an HxW depth map."""
+    out = np.zeros((height, width), dtype=np.float32)
+    valid = np.zeros((height, width), dtype=bool)
+    if points_rgb.shape[0] == 0:
+        return out, valid
+    x = points_rgb[:, 0]
+    y = points_rgb[:, 1]
+    z = points_rgb[:, 2]
+    u = float(model.fx) * (x / z) + float(model.cx)
+    v = float(model.fy) * (y / z) + float(model.cy)
+    ui = np.rint(u).astype(np.int32)
+    vi = np.rint(v).astype(np.int32)
+    in_bounds = (ui >= 0) & (ui < width) & (vi >= 0) & (vi < height) & np.isfinite(z) & (z > 0)
+    ui = ui[in_bounds]
+    vi = vi[in_bounds]
+    z = z[in_bounds]
+    if z.size == 0:
+        return out, valid
+    order = np.argsort(z)[::-1]
+    ui = ui[order]
+    vi = vi[order]
+    z = z[order]
+    out[vi, ui] = z.astype(np.float32)
+    valid[vi, ui] = True
+    return out, valid
+
+
+def _reproject_depth_to_rgb(
+    frame: spatial.SpatialFrame, depth: dict[str, Any], rgb: dict[str, Any]
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Reproject IR/mono depth onto the RGB image grid. Returns data, valid, alignment meta."""
+    rgb_h, rgb_w = int(rgb["shape"][0]), int(rgb["shape"][1])
+    source_alignment = _enum_name(depth.get("alignment"))
+
+    try:
+        cal = frame.get_calibration()
+    except spatial.SpatialError as exc:
+        raise DepthDeliveryError(
+            {
+                "code": "CALIBRATION_MISSING",
+                "message": (
+                    "Camera has RGB but depth is not RGB-aligned. Calibration is required "
+                    f"to reproject onto RGB ({exc})."
+                ),
+                "camera_has_rgb": True,
+                "missing": ["calibration"],
+                "depth_alignment": source_alignment,
+                "depth_frame_id": depth["frame_id"],
+                "rgb_frame_id": rgb["frame_id"],
+            }
+        ) from exc
+
+    rgb_model = _find_camera_model(
+        cal, frame_id=rgb["frame_id"], intrinsics_id=rgb.get("intrinsics_id")
+    )
+    if rgb_model is None:
+        raise DepthDeliveryError(
+            {
+                "code": "RGB_INTRINSICS_MISSING",
+                "message": "Camera has RGB but depth is not RGB-aligned. RGB intrinsics are required to reproject.",
+                "camera_has_rgb": True,
+                "missing": ["rgb_intrinsics"],
+                "depth_alignment": source_alignment,
+                "depth_frame_id": depth["frame_id"],
+                "rgb_frame_id": rgb["frame_id"],
+            }
+        )
+
+    points, points_frame, method = _points_in_frame(frame, depth, cal)
+    if points_frame != rgb["frame_id"]:
+        try:
+            transform = frame.get_coordinate_transform(points_frame, rgb["frame_id"])
+        except spatial.SpatialError as exc:
             raise DepthDeliveryError(
                 {
-                    "code": "DEPTH_NOT_ALIGNED_TO_RGB",
+                    "code": "DEPTH_TO_RGB_EXTRINSICS_MISSING",
                     "message": (
-                        "Camera has RGB, but depth is not SDK-aligned to RGB "
-                        f"(alignment={depth_alignment}, depth_frame_id={depth['frame_id']}, "
-                        f"rgb_frame_id={rgb['frame_id']}). "
-                        "Ainstec rule: DEPTH_MAP_ALIGN_CAMERA is IR/mono; otherwise RGB texture."
+                        "Camera has RGB but depth is not RGB-aligned. Need extrinsics "
+                        f"{points_frame} -> {rgb['frame_id']} to reproject ({exc})."
                     ),
                     "camera_has_rgb": True,
-                    "depth_alignment": depth_alignment,
-                    "depth_frame_id": depth["frame_id"],
-                    "rgb_frame_id": rgb["frame_id"],
-                    "reference": {
-                        "kind": "rgb",
-                        "frame_id": rgb["frame_id"],
-                        "width": rgb_w,
-                        "height": rgb_h,
-                        "intrinsics_id": rgb.get("intrinsics_id"),
-                    },
-                    "aligned_to_rgb": False,
+                    "missing": ["depth_to_rgb_extrinsics"],
+                    "from_frame": points_frame,
+                    "to_frame": rgb["frame_id"],
+                    "depth_alignment": source_alignment,
+                    "reproject_method": method,
                 }
-            )
-        return {
-            "mode": "rgbd_to_rgb",
-            "description": "RGBD: depth SDK-aligned to RGB image grid (Alignment.TO_RGB)",
-            "basis": "sdk_alignment_enum",
-            "reference": {
-                "kind": "rgb",
-                "frame_id": rgb["frame_id"],
-                "width": rgb_w,
-                "height": rgb_h,
-                "intrinsics_id": rgb.get("intrinsics_id"),
-            },
-            "depth_frame_id": depth["frame_id"],
-            "depth_alignment": depth_alignment,
-            "rgb_frame_id": rgb["frame_id"],
-            "same_frame_as_rgb": True,
-            "same_resolution_as_rgb": depth_h == rgb_h and depth_w == rgb_w,
-            "aligned_to_rgb": True,
-        }
+            ) from exc
+        points = _apply_rigid(points, _rigid_matrix(transform))
+
+    data, valid = _project_points_to_depth(points, rgb_model, rgb_h, rgb_w)
+    if not np.any(valid):
+        raise DepthDeliveryError(
+            {
+                "code": "REPROJECT_EMPTY",
+                "message": "Reprojection produced no depth pixels on the RGB grid.",
+                "camera_has_rgb": True,
+                "depth_alignment": source_alignment,
+                "reproject_method": method,
+            }
+        )
+
+    alignment = {
+        "mode": "rgbd_to_rgb",
+        "description": "RGBD: depth reprojected onto RGB image grid",
+        "basis": "reproject_to_rgb",
+        "reprojected": True,
+        "reproject_method": method,
+        "source_depth_alignment": source_alignment,
+        "source_depth_frame_id": depth["frame_id"],
+        "reference": {
+            "kind": "rgb",
+            "frame_id": rgb["frame_id"],
+            "width": rgb_w,
+            "height": rgb_h,
+            "intrinsics_id": rgb_model.id,
+        },
+        "depth_frame_id": rgb["frame_id"],
+        "depth_alignment": "TO_RGB",
+        "rgb_frame_id": rgb["frame_id"],
+        "same_frame_as_rgb": True,
+        "same_resolution_as_rgb": True,
+        "aligned_to_rgb": True,
+    }
+    return data, valid, alignment
+
+
+def _sdk_aligned_rgbd_block(
+    depth: dict[str, Any], rgb: dict[str, Any], depth_h: int, depth_w: int
+) -> dict[str, Any]:
+    rgb_h, rgb_w = int(rgb["shape"][0]), int(rgb["shape"][1])
+    return {
+        "mode": "rgbd_to_rgb",
+        "description": "RGBD: depth SDK-aligned to RGB image grid (Alignment.TO_RGB)",
+        "basis": "sdk_alignment_enum",
+        "reprojected": False,
+        "source_depth_alignment": "TO_RGB",
+        "source_depth_frame_id": depth["frame_id"],
+        "reference": {
+            "kind": "rgb",
+            "frame_id": rgb["frame_id"],
+            "width": rgb_w,
+            "height": rgb_h,
+            "intrinsics_id": rgb.get("intrinsics_id"),
+        },
+        "depth_frame_id": depth["frame_id"],
+        "depth_alignment": "TO_RGB",
+        "rgb_frame_id": rgb["frame_id"],
+        "same_frame_as_rgb": True,
+        "same_resolution_as_rgb": depth_h == rgb_h and depth_w == rgb_w,
+        "aligned_to_rgb": True,
+    }
+
+
+def _mono_alignment_block(depth: dict[str, Any], depth_h: int, depth_w: int) -> dict[str, Any]:
+    depth_alignment = _enum_name(depth.get("alignment"))
     mono_kind = "mono_ir" if depth_alignment == "TO_IR" else "mono_depth"
     return {
         "mode": "depth_to_mono",
         "description": "Depth only: aligned to mono depth/IR camera",
         "basis": "sdk_alignment_enum",
+        "reprojected": False,
         "reference": {
             "kind": mono_kind,
             "frame_id": depth["frame_id"],
@@ -322,20 +499,41 @@ def _alignment_block(
     }
 
 
-def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list[dict[str, Any]]:
+def _prepare_rgbd_depth(
+    frame: spatial.SpatialFrame, rgb: dict[str, Any]
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     depth = frame.get_depth()
+    depth_alignment = _enum_name(depth.get("alignment"))
     data, valid = _depth_arrays(depth)
     height, width = int(data.shape[0]), int(data.shape[1])
-    rgb = _try_rgb(frame) if camera_has_rgb else None
+    sdk_aligned = depth_alignment == "TO_RGB" and depth["frame_id"] == rgb["frame_id"]
+    if sdk_aligned:
+        return data, valid, _sdk_aligned_rgbd_block(depth, rgb, height, width)
+    return _reproject_depth_to_rgb(frame, depth, rgb)
+
+
+def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list[dict[str, Any]]:
+    if camera_has_rgb:
+        rgb = _try_rgb(frame)
+        if rgb is None:
+            raise DepthDeliveryError(
+                {
+                    "code": "RGB_MISSING",
+                    "message": "Camera has RGB capability but the frame has no RGB plane.",
+                    "camera_has_rgb": True,
+                }
+            )
+        data, valid, alignment = _prepare_rgbd_depth(frame, rgb)
+        height, width = int(data.shape[0]), int(data.shape[1])
+    else:
+        depth = frame.get_depth()
+        data, valid = _depth_arrays(depth)
+        height, width = int(data.shape[0]), int(data.shape[1])
+        alignment = _mono_alignment_block(depth, height, width)
+        rgb = None
+
     metric = _metric_png(data, valid)
     viz = _viz_png(data, valid)
-    alignment = _alignment_block(
-        camera_has_rgb=camera_has_rgb,
-        depth=depth,
-        rgb=rgb,
-        depth_h=height,
-        depth_w=width,
-    )
     images: list[dict[str, Any]] = []
     content: list[dict[str, Any]] = []
 
@@ -351,7 +549,7 @@ def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list
         "height": height,
         "shape": [height, width],
         "dtype": "float32",
-        "format": _enum_name(depth.get("format")),
+        "format": "DEPTH_F32_M",
         "unit": "m",
         "axis": "+Z optical depth (not Euclidean range)",
         "invalid": {
@@ -375,9 +573,7 @@ def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list
         "pixel_count": int(valid.size),
         "depth_min_m": None if not np.any(valid) else float(data[valid].min()),
         "depth_max_m": None if not np.any(valid) else float(data[valid].max()),
-        "ray_model": _enum_name(depth.get("ray_model")),
-        "free_from_m": None if depth.get("free_from_m") is None else float(depth["free_from_m"]),
-        "intrinsics_id": depth.get("intrinsics_id"),
+        "intrinsics_id": alignment["reference"].get("intrinsics_id"),
         "alignment": alignment,
     }
 
@@ -397,12 +593,13 @@ def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list
         )
         content.append({"type": "image", "data": _png_base64(rgb_img), "mimeType": "image/png"})
 
+    depth_frame_id = alignment["depth_frame_id"]
     images.append(
         {
             "role": "depth_viz",
             "mime_type": "image/png",
             "index": len(content),
-            "frame_id": depth["frame_id"],
+            "frame_id": depth_frame_id,
             "width": width,
             "height": height,
         }
@@ -414,7 +611,7 @@ def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list
             "role": "depth_metric",
             "mime_type": "image/png",
             "index": len(content),
-            "frame_id": depth["frame_id"],
+            "frame_id": depth_frame_id,
             "width": width,
             "height": height,
         }
@@ -482,7 +679,7 @@ TOOLS = [
         "description": (
             "Return depth as MCP images plus metadata. Branching is by camera capability: "
             "if the Ainstec camera has RGB, always returns RGBD with depth SDK-aligned to RGB "
-            "(may switch to an RGBD/TO_RGB profile); if depth is not RGB-aligned, fails clearly. "
+            "(may switch to an RGBD/TO_RGB profile); if depth is IR/mono-aligned, reprojects onto RGB (or fails if calibration is missing). "
             "If the camera has no RGB, returns depth aligned to the mono depth/IR camera. "
             "Images: optional RGB PNG, 8-bit depth viz PNG, 16-bit metric PNG "
             "(pixel_u16 * 0.001 = depth meters; 0 = invalid)."
