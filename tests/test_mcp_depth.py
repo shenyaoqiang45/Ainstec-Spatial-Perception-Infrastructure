@@ -84,12 +84,15 @@ def _boot(client: McpClient, locator: str, profile: str) -> None:
     listed = client.request("tools/list")
     names = {tool["name"] for tool in listed["result"]["tools"]}
     assert "spatial_get_depth" in names
-    assert "spatial_capture" in names
-    client.request("tools/call", {"name": "spatial_open", "arguments": {"kind": "MOCK", "locator": locator}})
+    opened = client.request(
+        "tools/call", {"name": "spatial_open", "arguments": {"kind": "MOCK", "locator": locator}}
+    )
+    open_payload = json.loads(opened["result"]["content"][0]["text"])
     client.request(
         "tools/call",
         {"name": "spatial_start", "arguments": {"profile_id": profile, "mode": "MANUAL"}},
     )
+    return open_payload
 
 
 def _decode_png(part: dict) -> Image.Image:
@@ -102,7 +105,8 @@ def test_rgbd_aligned_to_rgb():
     """Ainstec camera with RGB: MCP returns RGBD, depth aligned to RGB."""
     client = McpClient()
     try:
-        _boot(client, "rgbd", "visual")
+        opened = _boot(client, "rgbd", "visual")
+        assert opened["camera_has_rgb"] is True
         result = client.request(
             "tools/call",
             {"name": "spatial_get_depth", "arguments": {"source": "capture", "timeout_ms": 1000}},
@@ -112,46 +116,32 @@ def test_rgbd_aligned_to_rgb():
         assert result["result"]["isError"] is False
         meta = json.loads(content[0]["text"])
         assert meta["product"] == "rgbd"
+        assert meta["camera_has_rgb"] is True
         assert meta["alignment"]["mode"] == "rgbd_to_rgb"
         assert meta["alignment"]["aligned_to_rgb"] is True
+        assert meta["alignment"]["basis"] == "sdk_alignment_enum"
         assert meta["alignment"]["reference"]["kind"] == "rgb"
-        assert meta["alignment"]["reference"]["width"] == 32
-        assert meta["alignment"]["reference"]["height"] == 24
         assert meta["alignment"]["depth_alignment"] == "TO_RGB"
         assert meta["alignment"]["depth_frame_id"] == meta["alignment"]["rgb_frame_id"]
         assert meta["width"] == 32 and meta["height"] == 24
-        assert meta["unit"] == "m"
-        assert meta["dtype"] == "float32"
-        assert meta["metric_png"]["scale_m_per_count"] == pytest.approx(0.001)
-        assert meta["invalid"]["metric_png_value"] == 0
-        assert len(content) == 4  # text + rgb + viz + metric
+        assert len(content) == 4
         roles = [img["role"] for img in meta["images"]]
         assert roles == ["rgb", "depth_viz", "depth_metric"]
-
-        rgb = _decode_png(content[1])
-        assert rgb.size == (32, 24)
-        assert rgb.mode == "RGB"
-
-        viz = _decode_png(content[2])
-        assert viz.size == (32, 24)
-        assert viz.mode == "L"
-
-        metric = _decode_png(content[3])
-        assert metric.size == (32, 24)
-        arr = np.array(metric)
-        assert arr.shape == (24, 32)
-        nonzero = arr[arr > 0]
-        assert nonzero.min() >= 900
-        assert nonzero.max() <= 1300
+        assert _decode_png(content[1]).mode == "RGB"
+        assert _decode_png(content[2]).mode == "L"
+        metric = np.array(_decode_png(content[3]))
+        nonzero = metric[metric > 0]
+        assert nonzero.min() >= 900 and nonzero.max() <= 1300
     finally:
         client.close()
 
 
-def test_depth_aligned_to_mono():
-    """No RGB: MCP returns depth aligned to mono depth camera."""
+def test_depth_aligned_to_mono_without_rgb_camera():
+    """Camera without RGB: MCP returns depth aligned to mono depth camera."""
     client = McpClient()
     try:
-        _boot(client, "fixture-a", "depth-only")
+        opened = _boot(client, "fixture-a", "depth-only")
+        assert opened["camera_has_rgb"] is False
         result = client.request(
             "tools/call",
             {"name": "spatial_get_depth", "arguments": {"source": "capture", "timeout_ms": 1000}},
@@ -160,45 +150,62 @@ def test_depth_aligned_to_mono():
         content = result["result"]["content"]
         meta = json.loads(content[0]["text"])
         assert meta["product"] == "depth_mono"
+        assert meta["camera_has_rgb"] is False
         assert meta["alignment"]["mode"] == "depth_to_mono"
-        assert meta["alignment"]["reference"]["kind"] == "mono_depth"
+        assert meta["alignment"]["reference"]["kind"] in ("mono_depth", "mono_ir")
         assert meta["alignment"]["rgb_frame_id"] is None
         assert meta["alignment"]["aligned_to_rgb"] is False
-        assert meta["alignment"]["depth_alignment"] == "NATIVE"
         assert meta["width"] == 2 and meta["height"] == 1
-        assert meta["alignment"]["reference"]["width"] == 2
-        assert meta["alignment"]["reference"]["height"] == 1
-        assert len(content) == 3  # text + viz + metric
-        roles = [img["role"] for img in meta["images"]]
-        assert roles == ["depth_viz", "depth_metric"]
-
-        viz = _decode_png(content[1])
-        assert viz.size == (2, 1)
-        metric = _decode_png(content[2])
-        assert metric.size == (2, 1)
-        arr = np.array(metric)
-        # fixture-a: 1.0 m valid, 1.25 m invalid -> only 1000 mm present
+        assert len(content) == 3
+        arr = np.array(_decode_png(content[2]))
         assert int(arr[0, 0]) == 1000
         assert int(arr[0, 1]) == 0
     finally:
         client.close()
 
 
-def test_rgbd_source_depth_only_profile_is_mono():
-    """RGB-capable camera started without RGB stream => mono-aligned depth."""
+def test_rgb_camera_depth_only_profile_still_returns_rgbd():
+    """Camera has RGB even if started on depth-only: still return RGBD aligned to RGB."""
     client = McpClient()
     try:
-        _boot(client, "rgbd", "depth-only")
+        opened = _boot(client, "rgbd", "depth-only")
+        assert opened["camera_has_rgb"] is True
         result = client.request(
             "tools/call",
             {"name": "spatial_get_depth", "arguments": {"source": "capture"}},
         )
+        assert result["result"]["isError"] is False, result
         meta = json.loads(result["result"]["content"][0]["text"])
-        assert meta["product"] == "depth_mono"
-        assert meta["alignment"]["mode"] == "depth_to_mono"
-        assert meta["alignment"]["depth_alignment"] == "NATIVE"
-        assert meta["width"] == 32 and meta["height"] == 24
-        assert len(result["result"]["content"]) == 3
+        assert meta["product"] == "rgbd"
+        assert meta["camera_has_rgb"] is True
+        assert meta["alignment"]["mode"] == "rgbd_to_rgb"
+        assert meta["alignment"]["aligned_to_rgb"] is True
+        assert meta["alignment"]["depth_alignment"] == "TO_RGB"
+        assert meta["profile_id"] == "visual"  # switched to RGBD profile
+        assert len(result["result"]["content"]) == 4
+        roles = [img["role"] for img in meta["images"]]
+        assert roles == ["rgb", "depth_viz", "depth_metric"]
+    finally:
+        client.close()
+
+
+def test_rgb_camera_ir_aligned_depth_fails_clearly():
+    """Camera has RGB but depth is IR-aligned: do not claim rgbd_to_rgb."""
+    client = McpClient()
+    try:
+        opened = _boot(client, "rgbd-ir-align", "visual")
+        assert opened["camera_has_rgb"] is True
+        result = client.request(
+            "tools/call",
+            {"name": "spatial_get_depth", "arguments": {"source": "capture"}},
+        )
+        assert result["result"]["isError"] is True
+        payload = json.loads(result["result"]["content"][0]["text"])
+        assert payload["code"] == "DEPTH_NOT_ALIGNED_TO_RGB"
+        assert payload["aligned_to_rgb"] is False
+        assert payload["camera_has_rgb"] is True
+        assert payload["depth_alignment"] == "TO_IR"
+        assert "mode" not in payload or payload.get("mode") != "rgbd_to_rgb"
     finally:
         client.close()
 

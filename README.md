@@ -64,8 +64,10 @@ python ros2/spatial_node.py --kind MOCK --locator rgbd --profile visual
 | --- | --- |
 | `spatial_open` / `spatial_start` | 打开 Mock/回放/LIVE 会话并启动 profile |
 | `spatial_capture` / `spatial_latest` | 只返回帧摘要（含 depth/rgb 形状与对齐字段，不含像素） |
-| **`spatial_get_depth`** | **返回可查看的深度图（及 RGB）。有 RGB 时返回 RGBD，深度对齐到 RGB；无 RGB 时返回对齐到 mono 深度相机的深度图** |
+| **`spatial_get_depth`** | **按相机能力分支：相机有 RGB 则返回 RGBD（深度须 SDK 对齐到 RGB，否则明确失败）；无 RGB 则返回对齐到 mono/IR 的深度图** |
 | `spatial_scene_geometry` 等 | P1 只读几何 / 自由空间 / 局部地图 |
+
+分支依据是**相机是否具备 RGB 能力**（capabilities），不是当前 profile 是否启用了 RGB。有 RGB 但对齐状态不是 `TO_RGB`（例如厂商 `DEPTH_MAP_ALIGN_CAMERA` / IR 对齐）时工具返回 `isError`，不会把 `alignment.mode` 标成 `rgbd_to_rgb`。对齐依据是 SDK `Alignment` 枚举，不是宽高相同。
 
 `spatial_get_depth` 返回内容：
 

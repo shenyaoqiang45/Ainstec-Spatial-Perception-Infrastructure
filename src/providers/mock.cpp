@@ -23,6 +23,9 @@ struct MockSpec {
     bool imu = false;
     bool fixture = false;
     Fault fault = Fault::NONE;
+    // When true, camera reports RGB but depth stays on the IR/mono grid (TO_IR),
+    // simulating DEPTH_MAP_ALIGN_CAMERA on a device that still has an RGB module.
+    bool ir_aligned_depth = false;
 };
 
 const std::vector<MockSpec>& catalog() {
@@ -31,9 +34,10 @@ const std::vector<MockSpec>& catalog() {
         {"fixture-endpoint", "fixture-endpoint", "Fixture endpoint-only depth", false, false, true, Fault::NONE},
         {"fixture-plane", "fixture-plane", "Fixture coplanar points", false, false, true, Fault::NONE},
         {"fixture-plane-noisy", "fixture-plane-noisy", "Fixture plane with known residual", false, false, true, Fault::NONE},
-        {"rgbd", "mock-rgbd-0", "Mock RGB-D", true, false, false, Fault::NONE},
-        {"rgbd-imu", "mock-imu-0", "Mock RGB-D with IMU", true, true, false, Fault::NONE},
-        {"fault-empty", "mock-empty", "Mock empty frame", false, false, false, Fault::EMPTY},
+        {"rgbd", "mock-rgbd-0", "Mock RGB-D", true, false, false, Fault::NONE, false},
+        {"rgbd-imu", "mock-imu-0", "Mock RGB-D with IMU", true, true, false, Fault::NONE, false},
+        {"rgbd-ir-align", "mock-rgbd-ir", "Mock RGB with IR-aligned depth", true, false, false, Fault::NONE, true},
+        {"fault-empty", "mock-empty", "Mock empty frame", false, false, false, Fault::EMPTY, false},
         {"fault-capture", "mock-capture-fail", "Mock capture failure", false, false, false, Fault::CAPTURE},
         {"fault-disconnect", "mock-disconnect", "Mock disconnect", false, false, false, Fault::DISCONNECT},
         {"fault-block", "mock-block", "Mock blocking capture", false, false, false, Fault::BLOCK},
@@ -115,8 +119,14 @@ public:
             std::vector<std::string> visual{"depth", "points"};
             if (spec_.rgb) visual.insert(visual.begin(), "rgb");
             if (!spec_.fixture) visual.push_back("ir");
-            caps.profiles.push_back(make_profile("visual", visual, true));
-            caps.profiles.push_back(make_profile("depth-only", {"depth"}, true));
+            auto visual_profile = make_profile("visual", visual, true);
+            auto depth_only_profile = make_profile("depth-only", {"depth"}, true);
+            if (spec_.ir_aligned_depth) {
+                visual_profile.depth_alignment = Alignment::TO_IR;
+                depth_only_profile.depth_alignment = Alignment::TO_IR;
+            }
+            caps.profiles.push_back(visual_profile);
+            caps.profiles.push_back(depth_only_profile);
             if (spec_.imu) {
                 auto with_imu = visual;
                 with_imu.push_back("imu");
@@ -285,14 +295,20 @@ private:
             }
             return plane;
         }
-        // Match LIVE camsdk: when RGB is in the active profile, publish depth on the
-        // RGB grid (TO_RGB). Otherwise keep native mono-depth alignment.
-        const bool align_rgb = profile_.has("rgb");
+        // LIVE rule: RGB-capable devices with RGB texture alignment publish TO_RGB on
+        // the RGB grid when RGB is streamed. IR-aligned devices (DEPTH_MAP_ALIGN_CAMERA)
+        // stay on the mono/IR grid even if an RGB module exists.
+        const bool align_rgb = profile_.has("rgb") && !spec_.ir_aligned_depth;
         plane.frame_id = align_rgb ? spec_.source_id + "/rgb" : spec_.source_id + "/depth";
         plane.format = PlaneFormat::DEPTH_F32_M;
         plane.shape = {kHeight, kWidth};
         plane.intrinsics_id = align_rgb ? "k-rgb" : "k-depth";
-        plane.alignment = align_rgb ? Alignment::TO_RGB : Alignment::NATIVE;
+        if (align_rgb)
+            plane.alignment = Alignment::TO_RGB;
+        else if (spec_.ir_aligned_depth)
+            plane.alignment = Alignment::TO_IR;
+        else
+            plane.alignment = Alignment::NATIVE;
         plane.ray_model = RayModel::VERIFIED;
         plane.free_from_m = 0.2;
         std::vector<float> data(kWidth * kHeight, 1.0f);

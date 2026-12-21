@@ -3,13 +3,16 @@
 The server never opens a live camera unless the caller explicitly passes a
 LIVE locator. Geometry and map tools query the same core Spatial API.
 
-spatial_get_depth returns viewable depth (and RGB when available) as MCP
-image content plus metadata for multimodal clients (GPT/Grok):
+spatial_get_depth returns viewable depth (and RGB when the *camera* has RGB)
+as MCP image content plus metadata for multimodal clients (GPT/Grok):
 
-- Camera/frame with RGB: RGBD package; depth is aligned to the RGB image
-  (Alignment.TO_RGB on the Ainstec LIVE path and on Mock visual profiles).
-- No RGB: depth only, aligned to the mono depth camera (Alignment.NATIVE).
+- Ainstec camera with RGB capability: always returns RGBD with depth aligned
+  to RGB (switches to an RGBD/TO_RGB profile if needed). If the device depth
+  map is not RGB-aligned (e.g. DEPTH_MAP_ALIGN_CAMERA / TO_IR), the tool fails
+  instead of claiming alignment.
+- Camera without RGB: depth only, aligned to the mono depth/IR camera.
 
+Alignment claims come from the SDK Alignment enum, not from matching sizes.
 spatial_capture / spatial_latest still return bounded summaries only.
 """
 
@@ -30,6 +33,7 @@ import ainstec_spatial as spatial
 SESSION = None
 LAST_FRAME = None
 LOCAL_MAP = None
+CURRENT_PROFILE_ID = None
 
 # 16-bit metric PNG: pixel_count * METRIC_PNG_SCALE_M = depth meters; 0 = invalid.
 METRIC_PNG_SCALE_M = 0.001
@@ -106,6 +110,89 @@ def _try_rgb(frame: spatial.SpatialFrame) -> dict[str, Any] | None:
         return None
 
 
+class DepthDeliveryError(Exception):
+    """Structured MCP tool failure for depth/RGBD delivery."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+        super().__init__(payload.get("message", "depth delivery failed"))
+
+
+def _camera_has_rgb(caps: Any) -> bool:
+    stream = caps.streams.get("rgb")
+    return stream == spatial.Support.SUPPORTED
+
+
+def _profile_stream_names(profile: Any) -> set[str]:
+    streams = profile.streams
+    # pybind may expose Profile.streams as a list of names or a name->spec map.
+    if hasattr(streams, "keys"):
+        return set(streams.keys())
+    names: set[str] = set()
+    for item in streams:
+        if isinstance(item, str):
+            names.add(item)
+        elif hasattr(item, "name"):
+            names.add(item.name)
+        else:
+            names.add(str(item))
+    return names
+
+
+def _pick_rgbd_to_rgb_profile(caps: Any) -> str | None:
+    """Prefer a profile that includes RGB+depth and declares TO_RGB alignment."""
+    fallback = None
+    for profile in caps.profiles:
+        names = _profile_stream_names(profile)
+        if "rgb" not in names or "depth" not in names:
+            continue
+        align = _enum_name(getattr(profile, "depth_alignment", None))
+        if align == "TO_RGB":
+            return profile.profile_id
+        if fallback is None:
+            fallback = profile.profile_id
+    return fallback
+
+
+def _ensure_frame_for_depth(args: dict[str, Any]) -> Any:
+    """Capture a frame suitable for spatial_get_depth based on camera RGB capability."""
+    global SESSION, LAST_FRAME, CURRENT_PROFILE_ID
+    assert SESSION is not None
+    caps = SESSION.get_capabilities()
+    timeout_ms = int(args.get("timeout_ms", 1000))
+    source = args.get("source", "latest")
+
+    if _camera_has_rgb(caps):
+        profile_id = _pick_rgbd_to_rgb_profile(caps)
+        if profile_id is None:
+            raise DepthDeliveryError(
+                {
+                    "code": "RGBD_PROFILE_UNAVAILABLE",
+                    "message": "Camera reports RGB, but no profile exposes both rgb and depth.",
+                    "camera_has_rgb": True,
+                }
+            )
+        if CURRENT_PROFILE_ID != profile_id:
+            SESSION.stop()
+            config = spatial.StreamConfig()
+            config.profile_id = profile_id
+            config.mode = spatial.Mode.MANUAL
+            info = SESSION.start(config)
+            CURRENT_PROFILE_ID = info.profile.profile_id
+        LAST_FRAME = SESSION.capture(timeout_ms)
+        return LAST_FRAME, True
+
+    # Mono camera: keep current profile; capture if needed.
+    if source == "capture" or LAST_FRAME is None:
+        LAST_FRAME = SESSION.capture(timeout_ms)
+    elif source == "latest":
+        LAST_FRAME = SESSION.get_latest_frame()
+    else:
+        raise ValueError(f"unknown source {source}")
+    return LAST_FRAME, False
+
+
+
 def _depth_arrays(plane: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
     data = np.asarray(plane["data"], dtype=np.float32)
     if data.ndim != 2:
@@ -148,21 +235,60 @@ def _rgb_png(plane: dict[str, Any]) -> Image.Image:
     return Image.fromarray(array, mode="RGB")
 
 
+
 def _alignment_block(
     *,
-    has_rgb: bool,
+    camera_has_rgb: bool,
     depth: dict[str, Any],
     rgb: dict[str, Any] | None,
     depth_h: int,
     depth_w: int,
 ) -> dict[str, Any]:
+    """Build alignment metadata. mode=rgbd_to_rgb only when SDK says TO_RGB."""
     depth_alignment = _enum_name(depth.get("alignment"))
-    if has_rgb and rgb is not None:
+    # Alignment evidence is the SDK enum (and matching RGB frame_id when TO_RGB).
+    # Matching width/height alone is NOT sufficient (see SPATIAL_FRAME_V1.md).
+    if camera_has_rgb:
+        if rgb is None:
+            raise DepthDeliveryError(
+                {
+                    "code": "RGB_MISSING",
+                    "message": "Camera has RGB capability but the RGBD frame has no RGB plane.",
+                    "camera_has_rgb": True,
+                    "depth_alignment": depth_alignment,
+                    "depth_frame_id": depth["frame_id"],
+                }
+            )
         rgb_h, rgb_w = int(rgb["shape"][0]), int(rgb["shape"][1])
-        aligned = depth_alignment == "TO_RGB" and depth["frame_id"] == rgb["frame_id"] and depth_h == rgb_h and depth_w == rgb_w
+        sdk_aligned = depth_alignment == "TO_RGB" and depth["frame_id"] == rgb["frame_id"]
+        if not sdk_aligned:
+            raise DepthDeliveryError(
+                {
+                    "code": "DEPTH_NOT_ALIGNED_TO_RGB",
+                    "message": (
+                        "Camera has RGB, but depth is not SDK-aligned to RGB "
+                        f"(alignment={depth_alignment}, depth_frame_id={depth['frame_id']}, "
+                        f"rgb_frame_id={rgb['frame_id']}). "
+                        "Ainstec rule: DEPTH_MAP_ALIGN_CAMERA is IR/mono; otherwise RGB texture."
+                    ),
+                    "camera_has_rgb": True,
+                    "depth_alignment": depth_alignment,
+                    "depth_frame_id": depth["frame_id"],
+                    "rgb_frame_id": rgb["frame_id"],
+                    "reference": {
+                        "kind": "rgb",
+                        "frame_id": rgb["frame_id"],
+                        "width": rgb_w,
+                        "height": rgb_h,
+                        "intrinsics_id": rgb.get("intrinsics_id"),
+                    },
+                    "aligned_to_rgb": False,
+                }
+            )
         return {
             "mode": "rgbd_to_rgb",
-            "description": "RGBD: depth aligned to RGB image grid",
+            "description": "RGBD: depth SDK-aligned to RGB image grid (Alignment.TO_RGB)",
+            "basis": "sdk_alignment_enum",
             "reference": {
                 "kind": "rgb",
                 "frame_id": rgb["frame_id"],
@@ -173,15 +299,17 @@ def _alignment_block(
             "depth_frame_id": depth["frame_id"],
             "depth_alignment": depth_alignment,
             "rgb_frame_id": rgb["frame_id"],
-            "same_frame_as_rgb": depth["frame_id"] == rgb["frame_id"],
+            "same_frame_as_rgb": True,
             "same_resolution_as_rgb": depth_h == rgb_h and depth_w == rgb_w,
-            "aligned_to_rgb": aligned,
+            "aligned_to_rgb": True,
         }
+    mono_kind = "mono_ir" if depth_alignment == "TO_IR" else "mono_depth"
     return {
         "mode": "depth_to_mono",
-        "description": "Depth only: aligned to mono depth camera",
+        "description": "Depth only: aligned to mono depth/IR camera",
+        "basis": "sdk_alignment_enum",
         "reference": {
-            "kind": "mono_depth",
+            "kind": mono_kind,
             "frame_id": depth["frame_id"],
             "width": depth_w,
             "height": depth_h,
@@ -194,22 +322,26 @@ def _alignment_block(
     }
 
 
-def _depth_payload(frame: spatial.SpatialFrame) -> list[dict[str, Any]]:
+def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list[dict[str, Any]]:
     depth = frame.get_depth()
     data, valid = _depth_arrays(depth)
     height, width = int(data.shape[0]), int(data.shape[1])
-    rgb = _try_rgb(frame)
-    has_rgb = rgb is not None
+    rgb = _try_rgb(frame) if camera_has_rgb else None
     metric = _metric_png(data, valid)
     viz = _viz_png(data, valid)
     alignment = _alignment_block(
-        has_rgb=has_rgb, depth=depth, rgb=rgb, depth_h=height, depth_w=width
+        camera_has_rgb=camera_has_rgb,
+        depth=depth,
+        rgb=rgb,
+        depth_h=height,
+        depth_w=width,
     )
     images: list[dict[str, Any]] = []
     content: list[dict[str, Any]] = []
 
     meta: dict[str, Any] = {
-        "product": "rgbd" if has_rgb else "depth_mono",
+        "product": "rgbd" if camera_has_rgb else "depth_mono",
+        "camera_has_rgb": camera_has_rgb,
         "snapshot_id": frame.snapshot_id,
         "source_id": frame.source_id,
         "stream_epoch": frame.stream_epoch,
@@ -249,10 +381,9 @@ def _depth_payload(frame: spatial.SpatialFrame) -> list[dict[str, Any]]:
         "alignment": alignment,
     }
 
-    # text first; image indices in meta.images are 1-based into content after text
     content.append({"type": "text", "text": json.dumps(meta, ensure_ascii=True)})
 
-    if has_rgb and rgb is not None:
+    if camera_has_rgb and rgb is not None:
         rgb_img = _rgb_png(rgb)
         images.append(
             {
@@ -290,7 +421,6 @@ def _depth_payload(frame: spatial.SpatialFrame) -> list[dict[str, Any]]:
     )
     content.append({"type": "image", "data": _png_base64(metric), "mimeType": "image/png"})
 
-    # Re-emit text with final image table
     meta["images"] = images
     content[0] = {"type": "text", "text": json.dumps(meta, ensure_ascii=True)}
     return content
@@ -350,9 +480,10 @@ TOOLS = [
     {
         "name": "spatial_get_depth",
         "description": (
-            "Return depth for the latest snapshot (or capture one) as MCP images plus metadata. "
-            "If the frame has RGB (Ainstec RGB-D camera), returns RGBD with depth aligned to RGB. "
-            "If there is no RGB, returns depth aligned to the mono depth camera. "
+            "Return depth as MCP images plus metadata. Branching is by camera capability: "
+            "if the Ainstec camera has RGB, always returns RGBD with depth SDK-aligned to RGB "
+            "(may switch to an RGBD/TO_RGB profile); if depth is not RGB-aligned, fails clearly. "
+            "If the camera has no RGB, returns depth aligned to the mono depth/IR camera. "
             "Images: optional RGB PNG, 8-bit depth viz PNG, 16-bit metric PNG "
             "(pixel_u16 * 0.001 = depth meters; 0 = invalid)."
         ),
@@ -456,7 +587,7 @@ def _grid_from_args(args: dict[str, Any]) -> spatial.GridSpec:
 
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
     """Return a JSON payload dict, or MCP content parts for depth/RGBD images."""
-    global SESSION, LAST_FRAME, LOCAL_MAP
+    global SESSION, LAST_FRAME, LOCAL_MAP, CURRENT_PROFILE_ID
     if name == "spatial_discover":
         kind = _kind(args.get("kind", "MOCK"))
         sources = spatial.discover_sources(kind, 200)
@@ -475,8 +606,13 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | list[dict[str
         SESSION = spatial.open_session(ref)
         LAST_FRAME = None
         LOCAL_MAP = None
+        CURRENT_PROFILE_ID = None
         caps = SESSION.get_capabilities()
-        return {"source_id": caps.source_id, "build_id": caps.build_id}
+        return {
+            "source_id": caps.source_id,
+            "build_id": caps.build_id,
+            "camera_has_rgb": _camera_has_rgb(caps),
+        }
     if SESSION is None and name != "spatial_close":
         raise spatial.SpatialError("no session is open")
     if name == "spatial_capabilities":
@@ -497,7 +633,13 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | list[dict[str
         config.profile_id = args["profile_id"]
         config.mode = spatial.Mode.CONTINUOUS if args.get("mode") == "CONTINUOUS" else spatial.Mode.MANUAL
         info = SESSION.start(config)
-        return {"stream_epoch": info.stream_epoch, "profile_id": info.profile.profile_id}
+        CURRENT_PROFILE_ID = info.profile.profile_id
+        return {
+            "stream_epoch": info.stream_epoch,
+            "profile_id": info.profile.profile_id,
+            "depth_alignment": _enum_name(getattr(info.profile, "depth_alignment", None)),
+            "camera_has_rgb": _camera_has_rgb(SESSION.get_capabilities()),
+        }
     if name == "spatial_capture":
         LAST_FRAME = SESSION.capture(int(args.get("timeout_ms", 1000)))
         return _frame_summary(LAST_FRAME)
@@ -505,14 +647,8 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | list[dict[str
         LAST_FRAME = SESSION.get_latest_frame()
         return _frame_summary(LAST_FRAME)
     if name == "spatial_get_depth":
-        source = args.get("source", "latest")
-        if source == "capture" or LAST_FRAME is None:
-            LAST_FRAME = SESSION.capture(int(args.get("timeout_ms", 1000)))
-        elif source == "latest":
-            LAST_FRAME = SESSION.get_latest_frame()
-        else:
-            raise ValueError(f"unknown source {source}")
-        return _depth_payload(LAST_FRAME)
+        frame, camera_has_rgb = _ensure_frame_for_depth(args)
+        return _depth_payload(frame, camera_has_rgb=camera_has_rgb)
     if name == "spatial_health":
         health = SESSION.get_health()
         return {
@@ -527,6 +663,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | list[dict[str
         SESSION = None
         LAST_FRAME = None
         LOCAL_MAP = None
+        CURRENT_PROFILE_ID = None
         return {"closed": True}
     if name == "spatial_scene_geometry":
         if LAST_FRAME is None:
@@ -666,6 +803,12 @@ def main() -> None:
             else:
                 write_message({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": method}})
                 continue
+            write_message({"jsonrpc": "2.0", "id": msg_id, "result": result})
+        except DepthDeliveryError as exc:
+            result = {
+                "content": [{"type": "text", "text": json.dumps(exc.payload, ensure_ascii=True)}],
+                "isError": True,
+            }
             write_message({"jsonrpc": "2.0", "id": msg_id, "result": result})
         except spatial.SpatialError as exc:
             if not hasattr(exc, "status") or exc.status is None:

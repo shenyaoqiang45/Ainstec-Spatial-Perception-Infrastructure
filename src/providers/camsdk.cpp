@@ -114,10 +114,13 @@ public:
                 else spec.format = PlaneFormat::NORMAL_F32;
                 profile.add(name, spec);
             }
-            if (profile.has("depth"))
-                profile.depth_alignment = info_.camParam.depthType == DEPTH_MAP_ALIGN_RGB
-                                              ? Alignment::TO_RGB
-                                              : Alignment::NATIVE;
+            // libainstecmono architecture.md: DEPTH_MAP_ALIGN_CAMERA -> IR;
+            // otherwise depth is on the RGB texture grid.
+            if (profile.has("depth")) {
+                profile.depth_alignment =
+                    info_.camParam.depthType == DEPTH_MAP_ALIGN_CAMERA ? Alignment::TO_IR
+                                                                      : Alignment::TO_RGB;
+            }
             caps.profiles.push_back(profile);
         };
         add_profile("depth-points", {"depth", "points"});
@@ -171,16 +174,16 @@ public:
         }
         observation.calibration = calibration_;
 
-        // Depth map size follows verified rule:
-        // DEPTH_MAP_ALIGN_CAMERA -> IR size; otherwise (incl. RGB align) -> texture size.
+        // Depth map size/alignment follow libainstecmono architecture.md +
+        // ainstec_backend.cpp: DEPTH_MAP_ALIGN_CAMERA -> IR camera; otherwise RGB texture.
         const bool align_camera = info_.camParam.depthType == DEPTH_MAP_ALIGN_CAMERA;
-        const bool aligned_rgb = info_.camParam.depthType == DEPTH_MAP_ALIGN_RGB;
+        const bool aligned_rgb = !align_camera;
         const Id depth_frame = source_id_ + (aligned_rgb ? "/rgb" : "/depth");
         const uint32_t depth_w = static_cast<uint32_t>(
             align_camera ? info_.camParam.irWidth : info_.camParam.textureWidth);
         const uint32_t depth_h = static_cast<uint32_t>(
             align_camera ? info_.camParam.irHeight : info_.camParam.textureHeight);
-        const Alignment alignment = aligned_rgb ? Alignment::TO_RGB : Alignment::NATIVE;
+        const Alignment alignment = aligned_rgb ? Alignment::TO_RGB : Alignment::TO_IR;
 
         if (profile_.has("depth")) {
             if (!data.depthmap || data.depthmapSize < static_cast<size_t>(depth_w) * depth_h) {
@@ -290,8 +293,9 @@ private:
     Result<void> load_calibration() {
         Calibration cal;
         cal.calibration_id = source_id_ + "-live-cal";
-        const bool aligned_rgb = info_.camParam.depthType == DEPTH_MAP_ALIGN_RGB;
+        // Same rule as capture: CAMERA -> IR/CAM_LEFT; otherwise RGB texture/CAM_RGB.
         const bool align_camera = info_.camParam.depthType == DEPTH_MAP_ALIGN_CAMERA;
+        const bool aligned_rgb = !align_camera;
         auto add = [&](gen3d::CAMERA_POSITION pos, const Id& id, const Id& frame, int w,
                        int h) -> Result<void> {
             std::vector<double> k;
