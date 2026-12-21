@@ -28,6 +28,7 @@ set(AINSTEC_CORE_SOURCES
 )
 
 add_library(ainstec_spatial_core STATIC ${AINSTEC_CORE_SOURCES})
+set_target_properties(ainstec_spatial_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ainstec_spatial_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -2,13 +2,27 @@
 
 The server never opens a live camera unless the caller explicitly passes a
 LIVE locator. Geometry and map tools query the same core Spatial API.
+
+spatial_get_depth returns viewable depth (and RGB when available) as MCP
+image content plus metadata for multimodal clients (GPT/Grok):
+
+- Camera/frame with RGB: RGBD package; depth is aligned to the RGB image
+  (Alignment.TO_RGB on the Ainstec LIVE path and on Mock visual profiles).
+- No RGB: depth only, aligned to the mono depth camera (Alignment.NATIVE).
+
+spatial_capture / spatial_latest still return bounded summaries only.
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import sys
 from typing import Any
+
+import numpy as np
+from PIL import Image
 
 import ainstec_spatial as spatial
 
@@ -16,6 +30,10 @@ import ainstec_spatial as spatial
 SESSION = None
 LAST_FRAME = None
 LOCAL_MAP = None
+
+# 16-bit metric PNG: pixel_count * METRIC_PNG_SCALE_M = depth meters; 0 = invalid.
+METRIC_PNG_SCALE_M = 0.001
+METRIC_PNG_MAX_MM = 65535
 
 
 def _status(exc: spatial.SpatialError) -> dict[str, Any]:
@@ -37,9 +55,16 @@ def _frame_summary(frame: spatial.SpatialFrame) -> dict[str, Any]:
             "shape": list(plane["shape"]),
             "unit": "m",
             "ray_model": plane["ray_model"].name,
+            "alignment": _enum_name(plane.get("alignment")),
         }
     except spatial.SpatialError as exc:
         depth = {"state": exc.status}
+    rgb = None
+    try:
+        plane = frame.get_rgb()
+        rgb = {"frame_id": plane["frame_id"], "shape": list(plane["shape"])}
+    except spatial.SpatialError as exc:
+        rgb = {"state": exc.status}
     return {
         "snapshot_id": frame.snapshot_id,
         "source_id": frame.source_id,
@@ -52,6 +77,7 @@ def _frame_summary(frame: spatial.SpatialFrame) -> dict[str, Any]:
             "basis": frame.time.basis.name,
         },
         "depth": depth,
+        "rgb": rgb,
         "depth_valid": None if frame.quality.depth_valid is None else str(frame.quality.depth_valid),
         "imu": frame.imu.state.name,
     }
@@ -59,6 +85,215 @@ def _frame_summary(frame: spatial.SpatialFrame) -> dict[str, Any]:
 
 def _cells(values) -> list[int]:
     return [int(v) for v in list(values)]
+
+
+def _enum_name(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value.name if hasattr(value, "name") else str(value)
+
+
+def _png_base64(image: Image.Image) -> str:
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _try_rgb(frame: spatial.SpatialFrame) -> dict[str, Any] | None:
+    try:
+        return frame.get_rgb()
+    except spatial.SpatialError:
+        return None
+
+
+def _depth_arrays(plane: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    data = np.asarray(plane["data"], dtype=np.float32)
+    if data.ndim != 2:
+        raise ValueError("depth plane is not HxW")
+    mask = plane.get("valid_mask")
+    if mask is None:
+        valid = np.isfinite(data) & (data > 0)
+    else:
+        valid = np.asarray(mask).astype(bool) & np.isfinite(data) & (data > 0)
+    return data, valid
+
+
+def _metric_png(data: np.ndarray, valid: np.ndarray) -> Image.Image:
+    mm = np.zeros(data.shape, dtype=np.uint16)
+    scaled = np.rint(data * 1000.0)
+    scaled = np.clip(scaled, 0, METRIC_PNG_MAX_MM)
+    mm[valid] = scaled[valid].astype(np.uint16)
+    # Pillow rejects fromarray(..., mode="I;16"); plain fromarray keeps uint16 as I;16.
+    return Image.fromarray(mm)
+
+
+def _viz_png(data: np.ndarray, valid: np.ndarray) -> Image.Image:
+    viz = np.zeros(data.shape, dtype=np.uint8)
+    if np.any(valid):
+        vals = data[valid]
+        lo = float(vals.min())
+        hi = float(vals.max())
+        if hi <= lo:
+            viz[valid] = 255
+        else:
+            norm = (data - lo) / (hi - lo)
+            viz[valid] = np.clip(np.rint(norm[valid] * 255.0), 1, 255).astype(np.uint8)
+    return Image.fromarray(viz, mode="L")
+
+
+def _rgb_png(plane: dict[str, Any]) -> Image.Image:
+    array = np.asarray(plane["data"], dtype=np.uint8)
+    if array.ndim != 3 or array.shape[2] != 3:
+        raise ValueError("rgb plane is not HxWx3")
+    return Image.fromarray(array, mode="RGB")
+
+
+def _alignment_block(
+    *,
+    has_rgb: bool,
+    depth: dict[str, Any],
+    rgb: dict[str, Any] | None,
+    depth_h: int,
+    depth_w: int,
+) -> dict[str, Any]:
+    depth_alignment = _enum_name(depth.get("alignment"))
+    if has_rgb and rgb is not None:
+        rgb_h, rgb_w = int(rgb["shape"][0]), int(rgb["shape"][1])
+        aligned = depth_alignment == "TO_RGB" and depth["frame_id"] == rgb["frame_id"] and depth_h == rgb_h and depth_w == rgb_w
+        return {
+            "mode": "rgbd_to_rgb",
+            "description": "RGBD: depth aligned to RGB image grid",
+            "reference": {
+                "kind": "rgb",
+                "frame_id": rgb["frame_id"],
+                "width": rgb_w,
+                "height": rgb_h,
+                "intrinsics_id": rgb.get("intrinsics_id"),
+            },
+            "depth_frame_id": depth["frame_id"],
+            "depth_alignment": depth_alignment,
+            "rgb_frame_id": rgb["frame_id"],
+            "same_frame_as_rgb": depth["frame_id"] == rgb["frame_id"],
+            "same_resolution_as_rgb": depth_h == rgb_h and depth_w == rgb_w,
+            "aligned_to_rgb": aligned,
+        }
+    return {
+        "mode": "depth_to_mono",
+        "description": "Depth only: aligned to mono depth camera",
+        "reference": {
+            "kind": "mono_depth",
+            "frame_id": depth["frame_id"],
+            "width": depth_w,
+            "height": depth_h,
+            "intrinsics_id": depth.get("intrinsics_id"),
+        },
+        "depth_frame_id": depth["frame_id"],
+        "depth_alignment": depth_alignment,
+        "rgb_frame_id": None,
+        "aligned_to_rgb": False,
+    }
+
+
+def _depth_payload(frame: spatial.SpatialFrame) -> list[dict[str, Any]]:
+    depth = frame.get_depth()
+    data, valid = _depth_arrays(depth)
+    height, width = int(data.shape[0]), int(data.shape[1])
+    rgb = _try_rgb(frame)
+    has_rgb = rgb is not None
+    metric = _metric_png(data, valid)
+    viz = _viz_png(data, valid)
+    alignment = _alignment_block(
+        has_rgb=has_rgb, depth=depth, rgb=rgb, depth_h=height, depth_w=width
+    )
+    images: list[dict[str, Any]] = []
+    content: list[dict[str, Any]] = []
+
+    meta: dict[str, Any] = {
+        "product": "rgbd" if has_rgb else "depth_mono",
+        "snapshot_id": frame.snapshot_id,
+        "source_id": frame.source_id,
+        "stream_epoch": frame.stream_epoch,
+        "sequence": str(frame.sequence),
+        "profile_id": frame.profile_id,
+        "width": width,
+        "height": height,
+        "shape": [height, width],
+        "dtype": "float32",
+        "format": _enum_name(depth.get("format")),
+        "unit": "m",
+        "axis": "+Z optical depth (not Euclidean range)",
+        "invalid": {
+            "valid_mask": "u8[H,W] with 0=invalid 1=valid when present",
+            "metric_png_value": 0,
+            "note": "Invalid or non-finite or non-positive depths are encoded as 0 in metric PNG and black in viz PNG.",
+        },
+        "metric_png": {
+            "mime_type": "image/png",
+            "mode": "I;16",
+            "scale_m_per_count": METRIC_PNG_SCALE_M,
+            "max_m": METRIC_PNG_MAX_MM * METRIC_PNG_SCALE_M,
+            "formula": "depth_m = pixel_u16 * 0.001; 0 means invalid",
+        },
+        "viz_png": {
+            "mime_type": "image/png",
+            "mode": "L",
+            "note": "8-bit normalized visualization of valid depths only; not metric.",
+        },
+        "valid_count": int(valid.sum()),
+        "pixel_count": int(valid.size),
+        "depth_min_m": None if not np.any(valid) else float(data[valid].min()),
+        "depth_max_m": None if not np.any(valid) else float(data[valid].max()),
+        "ray_model": _enum_name(depth.get("ray_model")),
+        "free_from_m": None if depth.get("free_from_m") is None else float(depth["free_from_m"]),
+        "intrinsics_id": depth.get("intrinsics_id"),
+        "alignment": alignment,
+    }
+
+    # text first; image indices in meta.images are 1-based into content after text
+    content.append({"type": "text", "text": json.dumps(meta, ensure_ascii=True)})
+
+    if has_rgb and rgb is not None:
+        rgb_img = _rgb_png(rgb)
+        images.append(
+            {
+                "role": "rgb",
+                "mime_type": "image/png",
+                "index": len(content),
+                "frame_id": rgb["frame_id"],
+                "width": int(rgb["shape"][1]),
+                "height": int(rgb["shape"][0]),
+            }
+        )
+        content.append({"type": "image", "data": _png_base64(rgb_img), "mimeType": "image/png"})
+
+    images.append(
+        {
+            "role": "depth_viz",
+            "mime_type": "image/png",
+            "index": len(content),
+            "frame_id": depth["frame_id"],
+            "width": width,
+            "height": height,
+        }
+    )
+    content.append({"type": "image", "data": _png_base64(viz), "mimeType": "image/png"})
+
+    images.append(
+        {
+            "role": "depth_metric",
+            "mime_type": "image/png",
+            "index": len(content),
+            "frame_id": depth["frame_id"],
+            "width": width,
+            "height": height,
+        }
+    )
+    content.append({"type": "image", "data": _png_base64(metric), "mimeType": "image/png"})
+
+    # Re-emit text with final image table
+    meta["images"] = images
+    content[0] = {"type": "text", "text": json.dumps(meta, ensure_ascii=True)}
+    return content
 
 
 TOOLS = [
@@ -101,7 +336,7 @@ TOOLS = [
     },
     {
         "name": "spatial_capture",
-        "description": "Capture one manual snapshot and return bounded metadata.",
+        "description": "Capture one manual snapshot and return bounded metadata (no depth/RGB pixels).",
         "inputSchema": {
             "type": "object",
             "properties": {"timeout_ms": {"type": "integer"}},
@@ -109,8 +344,32 @@ TOOLS = [
     },
     {
         "name": "spatial_latest",
-        "description": "Read the latest published snapshot without triggering capture.",
+        "description": "Read the latest published snapshot summary without triggering capture (no pixels).",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "spatial_get_depth",
+        "description": (
+            "Return depth for the latest snapshot (or capture one) as MCP images plus metadata. "
+            "If the frame has RGB (Ainstec RGB-D camera), returns RGBD with depth aligned to RGB. "
+            "If there is no RGB, returns depth aligned to the mono depth camera. "
+            "Images: optional RGB PNG, 8-bit depth viz PNG, 16-bit metric PNG "
+            "(pixel_u16 * 0.001 = depth meters; 0 = invalid)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "enum": ["latest", "capture"],
+                    "description": "latest uses the last published frame; capture takes a new snapshot first.",
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Capture timeout when source=capture (default 1000).",
+                },
+            },
+        },
     },
     {
         "name": "spatial_health",
@@ -195,7 +454,8 @@ def _grid_from_args(args: dict[str, Any]) -> spatial.GridSpec:
     return grid
 
 
-def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
+    """Return a JSON payload dict, or MCP content parts for depth/RGBD images."""
     global SESSION, LAST_FRAME, LOCAL_MAP
     if name == "spatial_discover":
         kind = _kind(args.get("kind", "MOCK"))
@@ -244,6 +504,15 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "spatial_latest":
         LAST_FRAME = SESSION.get_latest_frame()
         return _frame_summary(LAST_FRAME)
+    if name == "spatial_get_depth":
+        source = args.get("source", "latest")
+        if source == "capture" or LAST_FRAME is None:
+            LAST_FRAME = SESSION.capture(int(args.get("timeout_ms", 1000)))
+        elif source == "latest":
+            LAST_FRAME = SESSION.get_latest_frame()
+        else:
+            raise ValueError(f"unknown source {source}")
+        return _depth_payload(LAST_FRAME)
     if name == "spatial_health":
         health = SESSION.get_health()
         return {
@@ -341,6 +610,12 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"unknown tool {name}")
 
 
+def _tool_result_content(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return payload
+    return [{"type": "text", "text": json.dumps(payload, ensure_ascii=True)}]
+
+
 def read_message() -> dict[str, Any] | None:
     headers = {}
     while True:
@@ -385,7 +660,7 @@ def main() -> None:
             elif method == "tools/call":
                 params = message.get("params") or {}
                 payload = call_tool(params.get("name", ""), params.get("arguments") or {})
-                result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
+                result = {"content": _tool_result_content(payload), "isError": False}
             elif method == "ping":
                 result = {}
             else:
@@ -393,7 +668,7 @@ def main() -> None:
                 continue
             write_message({"jsonrpc": "2.0", "id": msg_id, "result": result})
         except spatial.SpatialError as exc:
-            if not hasattr(exc, "status"):
+            if not hasattr(exc, "status") or exc.status is None:
                 write_message({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32000, "message": str(exc)}})
             else:
                 result = {

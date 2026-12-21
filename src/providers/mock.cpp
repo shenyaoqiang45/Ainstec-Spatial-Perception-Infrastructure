@@ -1,6 +1,7 @@
 #include "providers.hpp"
 #include "internal.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -62,7 +63,10 @@ Profile make_profile(const std::string& id, std::vector<std::string> streams, bo
         else if (name == "points") spec = {PlaneFormat::XYZ_F32_M, true, {}};
         profile.add(name, spec);
     }
-    if (depth) profile.depth_alignment = Alignment::NATIVE;
+    if (depth) {
+        const bool has_rgb = std::find(streams.begin(), streams.end(), "rgb") != streams.end();
+        profile.depth_alignment = has_rgb ? Alignment::TO_RGB : Alignment::NATIVE;
+    }
     return profile;
 }
 
@@ -281,11 +285,14 @@ private:
             }
             return plane;
         }
-        plane.frame_id = spec_.source_id + "/depth";
+        // Match LIVE camsdk: when RGB is in the active profile, publish depth on the
+        // RGB grid (TO_RGB). Otherwise keep native mono-depth alignment.
+        const bool align_rgb = profile_.has("rgb");
+        plane.frame_id = align_rgb ? spec_.source_id + "/rgb" : spec_.source_id + "/depth";
         plane.format = PlaneFormat::DEPTH_F32_M;
         plane.shape = {kHeight, kWidth};
-        plane.intrinsics_id = "k-depth";
-        plane.alignment = Alignment::NATIVE;
+        plane.intrinsics_id = align_rgb ? "k-rgb" : "k-depth";
+        plane.alignment = align_rgb ? Alignment::TO_RGB : Alignment::NATIVE;
         plane.ray_model = RayModel::VERIFIED;
         plane.free_from_m = 0.2;
         std::vector<float> data(kWidth * kHeight, 1.0f);
