@@ -218,6 +218,7 @@ def _ensure_frame_for_depth(args: dict[str, Any]) -> tuple[Any, bool]:
     # return remapTexture + Z on the same IR grid. Fall back to the current
     # profile when the device exposes no IR stream (e.g. fixture depth-only).
     profile_id = _pick_mono_ir_profile(caps)
+    switched_profile = False
     if profile_id is not None and CURRENT_PROFILE_ID != profile_id:
         SESSION.stop()
         config = spatial.StreamConfig()
@@ -225,8 +226,10 @@ def _ensure_frame_for_depth(args: dict[str, Any]) -> tuple[Any, bool]:
         config.mode = spatial.Mode.MANUAL
         info = SESSION.start(config)
         CURRENT_PROFILE_ID = info.profile.profile_id
+        switched_profile = True
+        LAST_FRAME = None
 
-    if source == "capture" or LAST_FRAME is None:
+    if switched_profile or source == "capture" or LAST_FRAME is None:
         LAST_FRAME = SESSION.capture(timeout_ms)
     elif source == "latest":
         LAST_FRAME = SESSION.get_latest_frame()
