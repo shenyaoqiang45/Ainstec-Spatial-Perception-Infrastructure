@@ -1,4 +1,4 @@
-﻿#include "providers.hpp"
+#include "providers.hpp"
 #include "internal.hpp"
 
 #include <Camera.h>
@@ -82,6 +82,7 @@ public:
         // rgbStatus is only valid after Open (libainstecmono architecture.md).
         rgb_ok_ = info_.rgbStatus == 0;
         if (rgb_ok_) request_rgb_aligned_depth_locked();
+        else request_ir_aligned_depth_locked();
         return load_calibration();
     }
 
@@ -167,7 +168,7 @@ public:
         // Re-read depthType so the depth size/alignment follow what the device
         // actually delivered (1 = texture/RGB alignment, textureWidth x textureHeight;
         // 2 = point cloud/IR alignment, irWidth x irHeight).
-        if (rgb_ok_) refresh_depth_type_locked();
+        refresh_depth_type_locked();
 
         Observation observation;
         observation.source_index = data.frameInfo.frameIndex;
@@ -236,6 +237,14 @@ public:
             }
         }
         if (profile_.has("ir")) {
+            // remapTexture layout (Common.h + util.hpp save_ir with isRemapTexture):
+            // each picture is irWidth*irHeight; for remap, perCount is forced to 2
+            // (bright + normal). Order is left pictures first, then right when
+            // reconstructionType != monocular: [L0, L1, (R0, R1)].
+            // SDK does not label which of L0/L1 is bright vs normal; English comment
+            // says "a bright and a normal picture", so L0 is treated as the first
+            // left remapped IR. depthType=2 depthmap shares this same IR grid, so
+            // L0 is pixel-aligned with Z. We publish L0 as the "ir" plane.
             const size_t need = static_cast<size_t>(info_.camParam.irWidth) * info_.camParam.irHeight;
             if (!data.remapTexture || data.remapTextureSize < need) {
                 observation.invalid_streams.insert("ir");
@@ -246,6 +255,7 @@ public:
                 plane.shape = {static_cast<uint32_t>(info_.camParam.irHeight),
                                static_cast<uint32_t>(info_.camParam.irWidth)};
                 plane.data = std::vector<uint8_t>(data.remapTexture, data.remapTexture + need);
+                if (calibration_) plane.intrinsics_id = "live-depth";
                 observation.planes["ir"] = std::move(plane);
             }
         }
@@ -319,6 +329,31 @@ private:
             } else if (requested_ok) {
                 // Read-back unavailable: trust a successful SetValue.
                 info_.camParam.depthType = DEPTH_MAP_ALIGN_RGB;
+            }
+        } catch (...) {
+            // Keep the depthType reported by the SDK.
+        }
+    }
+
+    // No-RGB cameras: ask for point-cloud/IR-aligned depth (Algo_DepthMapType = 2,
+    // depthType = DEPTH_MAP_ALIGN_CAMERA) so frameData.depthmap is irWidth x irHeight
+    // and each value is Z of point3D on the remapped IR grid. Pair with remapTexture.
+    void request_ir_aligned_depth_locked() noexcept {
+        try {
+            int32_t current = 0;
+            const bool have_current =
+                sdk_->GetValue(info_, gen3d::Algo_DepthMapType, current) == AC_OK;
+            bool requested_ok = have_current && current == DEPTH_MAP_ALIGN_CAMERA;
+            if (!requested_ok) {
+                requested_ok = sdk_->SetValue(info_, gen3d::Algo_DepthMapType,
+                                              static_cast<int32_t>(DEPTH_MAP_ALIGN_CAMERA)) == AC_OK;
+            }
+            int32_t applied = 0;
+            if (sdk_->GetValue(info_, gen3d::Algo_DepthMapType, applied) == AC_OK) {
+                if (applied == DEPTH_MAP_ALIGN_RGB || applied == DEPTH_MAP_ALIGN_CAMERA)
+                    info_.camParam.depthType = applied;
+            } else if (requested_ok) {
+                info_.camParam.depthType = DEPTH_MAP_ALIGN_CAMERA;
             }
         } catch (...) {
             // Keep the depthType reported by the SDK.

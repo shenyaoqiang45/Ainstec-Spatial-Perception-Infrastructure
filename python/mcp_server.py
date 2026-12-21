@@ -8,10 +8,13 @@ as MCP image content plus metadata for multimodal clients (GPT/Grok):
 
 - Ainstec camera with RGB capability: always returns RGBD with depth on the RGB
   grid (switches to an RGBD profile if needed). If the device depth is already
-  TO_RGB, it is returned as-is; if it is IR/mono-aligned, depth is reprojected
-  onto the RGB grid using point cloud or depth+intrinsics plus depth→RGB
-  extrinsics. Missing calibration inputs fail with an explicit error.
-- Camera without RGB: depth only, aligned to the mono depth/IR camera.
+  TO_RGB (depthType=1), depthmap Z is already in the RGB frame and is returned
+  unchanged. If depth is still IR-aligned (depthType=2), it is reprojected onto
+  the RGB grid. Missing calibration inputs fail with an explicit error.
+- Camera without RGB and depthType=2 (TO_IR): returns remapped IR (remapTexture,
+  first left image) plus the depthmap Z on the same irWidth x irHeight grid.
+  Both are pixel-aligned; the left remapped IR is not the raw mono original.
+- Camera without RGB and no IR stream available: depth-only fallback.
 
 Aligned-to-RGB claims require SDK TO_RGB or a completed reprojection — never
 size matching alone, and never a mere relabel.
@@ -112,6 +115,13 @@ def _try_rgb(frame: spatial.SpatialFrame) -> dict[str, Any] | None:
         return None
 
 
+def _try_ir(frame: spatial.SpatialFrame) -> dict[str, Any] | None:
+    try:
+        return frame.get_ir()
+    except spatial.SpatialError:
+        return None
+
+
 class DepthDeliveryError(Exception):
     """Structured MCP tool failure for depth/RGBD delivery."""
 
@@ -159,6 +169,23 @@ def _pick_rgbd_profile(caps: Any) -> str | None:
     return to_rgb or with_points or any_rgbd
 
 
+def _pick_mono_ir_profile(caps: Any) -> str | None:
+    """Pick a no-RGB profile that exposes depth + remapped IR (for depthType=2)."""
+    to_ir = None
+    any_depth_ir = None
+    for profile in caps.profiles:
+        names = _profile_stream_names(profile)
+        if "depth" not in names or "ir" not in names:
+            continue
+        if "rgb" in names:
+            continue
+        if any_depth_ir is None:
+            any_depth_ir = profile.profile_id
+        if _enum_name(getattr(profile, "depth_alignment", None)) == "TO_IR" and to_ir is None:
+            to_ir = profile.profile_id
+    return to_ir or any_depth_ir
+
+
 def _ensure_frame_for_depth(args: dict[str, Any]) -> tuple[Any, bool]:
     """Capture a frame suitable for spatial_get_depth based on camera RGB capability."""
     global SESSION, LAST_FRAME, CURRENT_PROFILE_ID
@@ -186,6 +213,18 @@ def _ensure_frame_for_depth(args: dict[str, Any]) -> tuple[Any, bool]:
             CURRENT_PROFILE_ID = info.profile.profile_id
         LAST_FRAME = SESSION.capture(timeout_ms)
         return LAST_FRAME, True
+
+    # No RGB: prefer a profile that also streams remapped IR so depthType=2 can
+    # return remapTexture + Z on the same IR grid. Fall back to the current
+    # profile when the device exposes no IR stream (e.g. fixture depth-only).
+    profile_id = _pick_mono_ir_profile(caps)
+    if profile_id is not None and CURRENT_PROFILE_ID != profile_id:
+        SESSION.stop()
+        config = spatial.StreamConfig()
+        config.profile_id = profile_id
+        config.mode = spatial.Mode.MANUAL
+        info = SESSION.start(config)
+        CURRENT_PROFILE_ID = info.profile.profile_id
 
     if source == "capture" or LAST_FRAME is None:
         LAST_FRAME = SESSION.capture(timeout_ms)
@@ -531,7 +570,7 @@ def _mono_alignment_block(depth: dict[str, Any], depth_h: int, depth_w: int) -> 
     mono_kind = "mono_ir" if depth_alignment == "TO_IR" else "mono_depth"
     return {
         "mode": "depth_to_mono",
-        "description": "Depth only: aligned to mono depth/IR camera",
+        "description": "Depth only: aligned to mono depth/IR camera (no remapped IR plane in this frame)",
         "basis": "sdk_alignment_enum",
         "reprojected": False,
         "reference": {
@@ -546,6 +585,57 @@ def _mono_alignment_block(depth: dict[str, Any], depth_h: int, depth_w: int) -> 
         "rgb_frame_id": None,
         "aligned_to_rgb": False,
     }
+
+
+def _remap_ir_alignment_block(
+    depth: dict[str, Any],
+    ir: dict[str, Any],
+    depth_h: int,
+    depth_w: int,
+) -> dict[str, Any]:
+    ir_h, ir_w = int(ir["shape"][0]), int(ir["shape"][1])
+    return {
+        "mode": "depth_to_remap_ir",
+        "description": (
+            "No RGB, depthType=2: depthmap Z is point3D.Z on the IR grid "
+            "(irWidth x irHeight), pixel-aligned with remapped IR (remapTexture)."
+        ),
+        "basis": "sdk_depthType_2_ir_grid",
+        "reprojected": False,
+        "depth_source": "sdk_depthmap",
+        "depth_values": "sdk_depthmap_passthrough",
+        "z_frame": "ir",
+        "z_transformed": False,
+        "ir_source": "sdk_remapTexture_left0",
+        "ir_note": (
+            "First left remapped IR image in remapTexture (offset 0, irWidth*irHeight). "
+            "SDK Common.h: bright and normal for left (then right if binocular). "
+            "util.hpp save_ir(isRemapTexture) writes L1,L2[,R1,R2]; bright vs normal "
+            "index is not labeled — L0 follows existing camsdk IR plane and shares "
+            "the depthType=2 grid with Z."
+        ),
+        "reference": {
+            "kind": "remap_ir",
+            "frame_id": ir["frame_id"],
+            "width": ir_w,
+            "height": ir_h,
+            "intrinsics_id": ir.get("intrinsics_id") or depth.get("intrinsics_id"),
+        },
+        "depth_frame_id": depth["frame_id"],
+        "depth_alignment": "TO_IR",
+        "ir_frame_id": ir["frame_id"],
+        "rgb_frame_id": None,
+        "same_frame_as_ir": depth["frame_id"] == ir["frame_id"],
+        "same_resolution_as_ir": depth_h == ir_h and depth_w == ir_w,
+        "aligned_to_rgb": False,
+    }
+
+
+def _ir_png(ir: dict[str, Any]) -> Image.Image:
+    data = np.asarray(ir["data"], dtype=np.uint8)
+    if data.ndim != 2:
+        raise ValueError("IR plane is not HxW")
+    return Image.fromarray(data, mode="L")
 
 
 def _prepare_rgbd_depth(
@@ -582,7 +672,54 @@ def _prepare_rgbd_depth(
     return _reproject_depth_to_rgb(frame, depth, rgb)
 
 
+def _prepare_mono_ir_depth(
+    frame: spatial.SpatialFrame,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any], dict[str, Any] | None]:
+    """No-RGB path: depthType=2 returns remapTexture + Z; otherwise depth-only fallback."""
+    depth = frame.get_depth()
+    data, valid = _depth_arrays(depth)
+    height, width = int(data.shape[0]), int(data.shape[1])
+    depth_alignment = _enum_name(depth.get("alignment"))
+    ir = _try_ir(frame)
+
+    if depth_alignment == "TO_IR":
+        if ir is None:
+            raise DepthDeliveryError(
+                {
+                    "code": "REMAP_IR_MISSING",
+                    "message": (
+                        "depthType=2 depth is on the IR grid but remapped IR "
+                        "(remapTexture) is missing from the frame; refusing to "
+                        "deliver Z without the aligned IR image."
+                    ),
+                    "camera_has_rgb": False,
+                    "depth_alignment": depth_alignment,
+                    "depth_shape": [height, width],
+                }
+            )
+        ir_h, ir_w = int(ir["shape"][0]), int(ir["shape"][1])
+        if (height, width) != (ir_h, ir_w):
+            raise DepthDeliveryError(
+                {
+                    "code": "REMAP_IR_SIZE_MISMATCH",
+                    "message": (
+                        "depthType=2 depthmap size differs from remapped IR; "
+                        "refusing to claim pixel alignment."
+                    ),
+                    "camera_has_rgb": False,
+                    "depth_shape": [height, width],
+                    "ir_shape": [ir_h, ir_w],
+                    "depth_alignment": depth_alignment,
+                }
+            )
+        return data, valid, _remap_ir_alignment_block(depth, ir, height, width), ir
+
+    # No TO_IR label: keep depth-only fallback (e.g. fixture depth-only mocks).
+    return data, valid, _mono_alignment_block(depth, height, width), None
+
+
 def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list[dict[str, Any]]:
+    ir: dict[str, Any] | None = None
     if camera_has_rgb:
         rgb = _try_rgb(frame)
         if rgb is None:
@@ -596,19 +733,20 @@ def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list
         data, valid, alignment = _prepare_rgbd_depth(frame, rgb)
         height, width = int(data.shape[0]), int(data.shape[1])
     else:
-        depth = frame.get_depth()
-        data, valid = _depth_arrays(depth)
-        height, width = int(data.shape[0]), int(data.shape[1])
-        alignment = _mono_alignment_block(depth, height, width)
         rgb = None
+        data, valid, alignment, ir = _prepare_mono_ir_depth(frame)
+        height, width = int(data.shape[0]), int(data.shape[1])
 
     metric = _metric_png(data, valid)
     viz = _viz_png(data, valid)
     images: list[dict[str, Any]] = []
     content: list[dict[str, Any]] = []
 
+    product = "rgbd" if camera_has_rgb else (
+        "depth_ir" if alignment.get("mode") == "depth_to_remap_ir" else "depth_mono"
+    )
     meta: dict[str, Any] = {
-        "product": "rgbd" if camera_has_rgb else "depth_mono",
+        "product": product,
         "camera_has_rgb": camera_has_rgb,
         "snapshot_id": frame.snapshot_id,
         "source_id": frame.source_id,
@@ -637,7 +775,7 @@ def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list
         "viz_png": {
             "mime_type": "image/png",
             "mode": "L",
-            "note": "8-bit normalized visualization of valid depths only; not metric.",
+            "note": "8-bit normalized visualization of valid depths only; not metric; not a substitute for remapped IR.",
         },
         "valid_count": int(valid.sum()),
         "pixel_count": int(valid.size),
@@ -662,6 +800,21 @@ def _depth_payload(frame: spatial.SpatialFrame, *, camera_has_rgb: bool) -> list
             }
         )
         content.append({"type": "image", "data": _png_base64(rgb_img), "mimeType": "image/png"})
+
+    if (not camera_has_rgb) and ir is not None:
+        ir_img = _ir_png(ir)
+        images.append(
+            {
+                "role": "ir_remap",
+                "mime_type": "image/png",
+                "index": len(content),
+                "frame_id": ir["frame_id"],
+                "width": int(ir["shape"][1]),
+                "height": int(ir["shape"][0]),
+                "note": "Remapped IR (remapTexture left0); pixel-aligned with depth_metric Z",
+            }
+        )
+        content.append({"type": "image", "data": _png_base64(ir_img), "mimeType": "image/png"})
 
     depth_frame_id = alignment["depth_frame_id"]
     images.append(
@@ -748,10 +901,11 @@ TOOLS = [
         "name": "spatial_get_depth",
         "description": (
             "Return depth as MCP images plus metadata. Branching is by camera capability: "
-            "if the Ainstec camera has RGB, always returns RGBD with depth SDK-aligned to RGB "
-            "(may switch to an RGBD/TO_RGB profile); if depth is IR/mono-aligned, reprojects onto RGB (or fails if calibration is missing). "
-            "If the camera has no RGB, returns depth aligned to the mono depth/IR camera. "
-            "Images: optional RGB PNG, 8-bit depth viz PNG, 16-bit metric PNG "
+            "if the Ainstec camera has RGB, always returns RGBD with depth on the RGB grid "
+            "(depthType=1 passthrough; depthType=2 reprojects onto RGB, or fails if calibration is missing). "
+            "If the camera has no RGB and depthType=2, returns remapped IR (remapTexture) plus "
+            "depthmap Z on the same IR grid. "
+            "Images: optional RGB or remapped-IR PNG, 8-bit depth viz PNG, 16-bit metric PNG "
             "(pixel_u16 * 0.001 = depth meters; 0 = invalid)."
         ),
         "inputSchema": {

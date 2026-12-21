@@ -37,6 +37,8 @@ const std::vector<MockSpec>& catalog() {
         {"rgbd", "mock-rgbd-0", "Mock RGB-D", true, false, false, Fault::NONE, false},
         {"rgbd-imu", "mock-imu-0", "Mock RGB-D with IMU", true, true, false, Fault::NONE, false},
         {"rgbd-ir-align", "mock-rgbd-ir", "Mock RGB with IR-aligned depth", true, false, false, Fault::NONE, true},
+        // No RGB, depthType=2 (TO_IR): depthmap Z on IR grid, paired with remapped IR.
+        {"mono-ir", "mock-mono-ir", "Mock mono IR-aligned depth", false, false, false, Fault::NONE, true},
         {"fault-empty", "mock-empty", "Mock empty frame", false, false, false, Fault::EMPTY, false},
         {"fault-capture", "mock-capture-fail", "Mock capture failure", false, false, false, Fault::CAPTURE},
         {"fault-disconnect", "mock-disconnect", "Mock disconnect", false, false, false, Fault::DISCONNECT},
@@ -341,7 +343,16 @@ private:
         plane.frame_id = spec_.source_id + "/depth";
         plane.format = PlaneFormat::IR8;
         plane.shape = {kHeight, kWidth};
-        plane.data = std::vector<uint8_t>(kWidth * kHeight, 90);
+        // Distinctive remapped-IR pattern (not a flat fill) so MCP tests can tell
+        // remapTexture apart from a depth visualization derived from Z.
+        std::vector<uint8_t> data(kWidth * kHeight);
+        for (uint32_t v = 0; v < kHeight; ++v) {
+            for (uint32_t u = 0; u < kWidth; ++u) {
+                data[static_cast<size_t>(v) * kWidth + u] =
+                    static_cast<uint8_t>((u + 3 * v) % 200 + 20);
+            }
+        }
+        plane.data = std::move(data);
         return plane;
     }
 

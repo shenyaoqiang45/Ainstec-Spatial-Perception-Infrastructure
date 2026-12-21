@@ -234,10 +234,10 @@ def test_summary_tools_remain_summary_only():
 
 def test_rgbd_sdk_aligned_depth_is_passthrough_with_rgb_intrinsics():
     """depthType=1 on an RGB camera: depthmap is returned unchanged (Z already in RGB frame)."""
-    import ainstec_spatial as spatial
-
     # Reference: the mock depth plane exactly as the SDK-aligned path delivers it.
     sys.path.insert(0, PYTHONPATH)
+    import ainstec_spatial as spatial
+
     ref = spatial.SourceRef()
     ref.kind = spatial.SourceKind.MOCK
     ref.locator = "rgbd"
@@ -299,5 +299,89 @@ def test_rgbd_reprojection_reports_rgb_z_and_intrinsics():
         assert align["depth_source"] == "reprojected_from_ir_grid"
         assert align["z_frame"] == "rgb"
         assert align["rgb_intrinsics"]["id"] == "k-rgb"
+    finally:
+        client.close()
+
+
+def test_no_rgb_depth_type_2_returns_remap_ir_plus_z():
+    """No RGB + depthType=2: remapped IR (remapTexture) + Z, same IR grid, pixel-aligned."""
+    client = McpClient()
+    try:
+        opened = _boot(client, "mono-ir", "visual")
+        assert opened["camera_has_rgb"] is False
+        result = client.request(
+            "tools/call",
+            {"name": "spatial_get_depth", "arguments": {"source": "capture", "timeout_ms": 1000}},
+        )
+        assert result["result"]["isError"] is False, result
+        content = result["result"]["content"]
+        meta = json.loads(content[0]["text"])
+        assert meta["product"] == "depth_ir"
+        assert meta["camera_has_rgb"] is False
+        align = meta["alignment"]
+        assert align["mode"] == "depth_to_remap_ir"
+        assert align["depth_alignment"] == "TO_IR"
+        assert align["reprojected"] is False
+        assert align["aligned_to_rgb"] is False
+        assert align["same_resolution_as_ir"] is True
+        assert align["ir_source"] == "sdk_remapTexture_left0"
+        assert align["z_frame"] == "ir"
+        assert align["depth_values"] == "sdk_depthmap_passthrough"
+        assert meta["width"] == 32 and meta["height"] == 24
+        assert [img["role"] for img in meta["images"]] == ["ir_remap", "depth_viz", "depth_metric"]
+        assert len(content) == 4
+        ir_img = _decode_png(content[1])
+        assert ir_img.mode == "L"
+        assert ir_img.size == (32, 24)
+        ir_arr = np.array(ir_img)
+        # Distinctive remapped-IR pattern from mock, not a flat fill and not depth viz.
+        assert ir_arr[0, 0] == 20
+        assert ir_arr[0, 1] == 21
+        assert ir_arr[1, 0] == 23
+        assert len(np.unique(ir_arr)) > 8
+        metric = np.array(_decode_png(content[3]))
+        assert metric.shape == (24, 32)
+        # Z passthrough: mock depth is 1.0 m except invalid pixel 0.
+        assert int(metric[0, 1]) == 1000
+        assert int(metric[0, 0]) == 0
+    finally:
+        client.close()
+
+
+def test_no_rgb_depth_type_2_switches_from_depth_only_profile():
+    """No RGB: spatial_get_depth switches to a depth+IR profile when available."""
+    client = McpClient()
+    try:
+        opened = _boot(client, "mono-ir", "depth-only")
+        assert opened["camera_has_rgb"] is False
+        result = client.request(
+            "tools/call",
+            {"name": "spatial_get_depth", "arguments": {"source": "capture"}},
+        )
+        assert result["result"]["isError"] is False, result
+        meta = json.loads(result["result"]["content"][0]["text"])
+        assert meta["product"] == "depth_ir"
+        assert meta["profile_id"] == "visual"
+        assert meta["alignment"]["mode"] == "depth_to_remap_ir"
+        assert [img["role"] for img in meta["images"]] == ["ir_remap", "depth_viz", "depth_metric"]
+    finally:
+        client.close()
+
+
+def test_fixture_without_ir_still_returns_depth_mono():
+    """Depth-only fixture without IR stream keeps the depth_mono fallback."""
+    client = McpClient()
+    try:
+        opened = _boot(client, "fixture-a", "depth-only")
+        assert opened["camera_has_rgb"] is False
+        result = client.request(
+            "tools/call",
+            {"name": "spatial_get_depth", "arguments": {"source": "capture", "timeout_ms": 1000}},
+        )
+        assert result["result"]["isError"] is False, result
+        meta = json.loads(result["result"]["content"][0]["text"])
+        assert meta["product"] == "depth_mono"
+        assert meta["alignment"]["mode"] == "depth_to_mono"
+        assert [img["role"] for img in meta["images"]] == ["depth_viz", "depth_metric"]
     finally:
         client.close()
