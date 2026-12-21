@@ -230,3 +230,74 @@ def test_summary_tools_remain_summary_only():
     finally:
         client.close()
 
+
+
+def test_rgbd_sdk_aligned_depth_is_passthrough_with_rgb_intrinsics():
+    """depthType=1 on an RGB camera: depthmap is returned unchanged (Z already in RGB frame)."""
+    import ainstec_spatial as spatial
+
+    # Reference: the mock depth plane exactly as the SDK-aligned path delivers it.
+    sys.path.insert(0, PYTHONPATH)
+    ref = spatial.SourceRef()
+    ref.kind = spatial.SourceKind.MOCK
+    ref.locator = "rgbd"
+    session = spatial.open_session(ref)
+    config = spatial.StreamConfig()
+    config.profile_id = "visual"
+    config.mode = spatial.Mode.MANUAL
+    session.start(config)
+    frame = session.capture(1000)
+    depth = frame.get_depth()
+    assert depth["alignment"].name == "TO_RGB"
+    expected = np.asarray(depth["data"], dtype=np.float32).copy()
+    mask = np.asarray(depth["valid_mask"]).astype(bool)
+    expected_mm = np.zeros(expected.shape, dtype=np.uint16)
+    expected_mm[mask] = np.rint(expected[mask] * 1000.0).astype(np.uint16)
+    session.close()
+
+    client = McpClient()
+    try:
+        _boot(client, "rgbd", "visual")
+        result = client.request(
+            "tools/call",
+            {"name": "spatial_get_depth", "arguments": {"source": "capture"}},
+        )
+        assert result["result"]["isError"] is False, result
+        content = result["result"]["content"]
+        meta = json.loads(content[0]["text"])
+        align = meta["alignment"]
+        assert align["reprojected"] is False
+        assert align["depth_source"] == "sdk_depthmap"
+        assert align["depth_values"] == "sdk_depthmap_passthrough"
+        assert align["z_frame"] == "rgb"
+        assert align["z_transformed"] is False
+        metric = np.array(_decode_png(content[3]))
+        assert metric.shape == expected_mm.shape
+        np.testing.assert_array_equal(metric, expected_mm)
+        k = align["rgb_intrinsics"]
+        assert k is not None and k["id"] == "k-rgb"
+        assert k["fx"] == 32 and k["fy"] == 32 and k["cx"] == 16 and k["cy"] == 12
+        # X, Y in the RGB frame follow from these intrinsics and the returned Z.
+        z = float(metric[12, 16]) / 1000.0
+        assert abs((16 - k["cx"]) * z / k["fx"]) < 1e-9
+    finally:
+        client.close()
+
+
+def test_rgbd_reprojection_reports_rgb_z_and_intrinsics():
+    client = McpClient()
+    try:
+        _boot(client, "rgbd-ir-align", "visual")
+        result = client.request(
+            "tools/call",
+            {"name": "spatial_get_depth", "arguments": {"source": "capture"}},
+        )
+        assert result["result"]["isError"] is False, result
+        meta = json.loads(result["result"]["content"][0]["text"])
+        align = meta["alignment"]
+        assert align["reprojected"] is True
+        assert align["depth_source"] == "reprojected_from_ir_grid"
+        assert align["z_frame"] == "rgb"
+        assert align["rgb_intrinsics"]["id"] == "k-rgb"
+    finally:
+        client.close()

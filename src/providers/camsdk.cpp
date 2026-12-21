@@ -81,6 +81,7 @@ public:
         opened_ = true;
         // rgbStatus is only valid after Open (libainstecmono architecture.md).
         rgb_ok_ = info_.rgbStatus == 0;
+        if (rgb_ok_) request_rgb_aligned_depth_locked();
         return load_calibration();
     }
 
@@ -163,6 +164,10 @@ public:
         }
         if (cancel_) return fail(Status::CANCELLED, "live capture cancelled");
         if (ret != AC_OK) return sdk_error(Status::CAPTURE_FAILED, "Capture", ret);
+        // Re-read depthType so the depth size/alignment follow what the device
+        // actually delivered (1 = texture/RGB alignment, textureWidth x textureHeight;
+        // 2 = point cloud/IR alignment, irWidth x irHeight).
+        if (rgb_ok_) refresh_depth_type_locked();
 
         Observation observation;
         observation.source_index = data.frameInfo.frameIndex;
@@ -208,7 +213,10 @@ public:
             } else {
                 const size_t count = data.pointCount ? data.pointCount : data.point3DSize / 3;
                 std::vector<float> mm(data.point3D, data.point3D + count * 3);
-                observation.planes["points"] = points_from_mm(depth_frame, std::move(mm));
+                // frameData.point3D is organised on the IR grid (irWidth * irHeight * 3)
+                // whatever depthType is. Even when depthmap is RGB-aligned, point3D is
+                // not an RGB-grid cloud, so it stays in the /depth frame.
+                observation.planes["points"] = points_from_mm(source_id_ + "/depth", std::move(mm));
             }
         }
         if (profile_.has("rgb")) {
@@ -288,6 +296,46 @@ private:
         info_.outputSettings = os;
     }
 
+    // RGB cameras: ask the device for texture/RGB-aligned depth (Algo_DepthMapType = 1,
+    // depthType = DEPTH_MAP_ALIGN_RGB) so frameData.depthmap is on the RGB grid and its
+    // Z is already Z in the RGB coordinate system. The SDK default differs between
+    // releases (1 or 2), so this is requested explicitly instead of assumed.
+    // Failure is not fatal: depthType is re-read and the MCP falls back to
+    // reprojecting IR-grid depth onto RGB.
+    void request_rgb_aligned_depth_locked() noexcept {
+        try {
+            int32_t current = 0;
+            const bool have_current =
+                sdk_->GetValue(info_, gen3d::Algo_DepthMapType, current) == AC_OK;
+            bool requested_ok = have_current && current == DEPTH_MAP_ALIGN_RGB;
+            if (!requested_ok) {
+                requested_ok = sdk_->SetValue(info_, gen3d::Algo_DepthMapType,
+                                              static_cast<int32_t>(DEPTH_MAP_ALIGN_RGB)) == AC_OK;
+            }
+            int32_t applied = 0;
+            if (sdk_->GetValue(info_, gen3d::Algo_DepthMapType, applied) == AC_OK) {
+                if (applied == DEPTH_MAP_ALIGN_RGB || applied == DEPTH_MAP_ALIGN_CAMERA)
+                    info_.camParam.depthType = applied;
+            } else if (requested_ok) {
+                // Read-back unavailable: trust a successful SetValue.
+                info_.camParam.depthType = DEPTH_MAP_ALIGN_RGB;
+            }
+        } catch (...) {
+            // Keep the depthType reported by the SDK.
+        }
+    }
+
+    void refresh_depth_type_locked() noexcept {
+        try {
+            int32_t value = 0;
+            if (sdk_->GetValue(info_, gen3d::Algo_DepthMapType, value) == AC_OK &&
+                (value == DEPTH_MAP_ALIGN_RGB || value == DEPTH_MAP_ALIGN_CAMERA)) {
+                info_.camParam.depthType = value;
+            }
+        } catch (...) {
+        }
+    }
+
     void close_device() noexcept {
         std::lock_guard<std::mutex> lock(mu_);
         if (!opened_ || !sdk_) return;
@@ -338,7 +386,9 @@ private:
                 if (sdk_->Get3DCameraExtrinsic(info_, gen3d::POINT_TO_CAM_RGB, matrix) == AC_OK &&
                     matrix.size() >= 16) {
                     RigidTransform transform;
-                    transform.from_frame = source_id_ + (aligned_rgb ? "/rgb" : "/depth");
+                    // POINT_TO_CAM_RGB is "point cloud -> RGB". The point cloud is the IR
+                    // grid, so the source frame is /depth even if depthmap is RGB-aligned.
+                    transform.from_frame = source_id_ + "/depth";
                     transform.to_frame = source_id_ + "/rgb";
                     for (int i = 0; i < 16; ++i)
                         transform.matrix[static_cast<size_t>(i)] = matrix[static_cast<size_t>(i)];

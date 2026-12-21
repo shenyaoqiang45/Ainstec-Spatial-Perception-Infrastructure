@@ -64,10 +64,12 @@ python ros2/spatial_node.py --kind MOCK --locator rgbd --profile visual
 | --- | --- |
 | `spatial_open` / `spatial_start` | 打开 Mock/回放/LIVE 会话并启动 profile |
 | `spatial_capture` / `spatial_latest` | 只返回帧摘要（含 depth/rgb 形状与对齐字段，不含像素） |
-| **`spatial_get_depth`** | **按相机能力分支：相机有 RGB 则返回 RGBD（深度须 SDK 对齐到 RGB，否则明确失败）；无 RGB 则返回对齐到 mono/IR 的深度图** |
+| **`spatial_get_depth`** | **按相机能力分支：相机有 RGB 则返回 RGBD（深度已 SDK 对齐到 RGB 时原样返回，仍在 IR 网格时重投影到 RGB）；无 RGB 则返回对齐到 mono/IR 的深度图** |
 | `spatial_scene_geometry` 等 | P1 只读几何 / 自由空间 / 局部地图 |
 
 分支依据是**相机是否具备 RGB 能力**（capabilities），不是当前 profile 是否启用了 RGB。有 RGB 且已是 `TO_RGB` 时直接返回 RGBD；若深度是 IR/mono 对齐，则用点云或深度+内参，加上深度→RGB 外参，重投影到 RGB 网格后再返回 RGBD（`alignment.basis=reproject_to_rgb`）。缺少标定/点云时才 `isError` 并写明缺什么。无 RGB 相机返回 mono 深度。对齐依据是 SDK 枚举或实际重投影，不是宽高相同。
+
+Ainstec RGBD 规则（LIVE）：rgbStatus == 0 表示有 RGB。有 RGB 时打开相机后显式设置 Algo_DepthMapType = 1（depthType = 1，纹理/RGB 对齐），每次采集后回读 Algo_DepthMapType 以确定深度尺寸和对齐。depthType = 1 时 depthmap 尺寸为 textureWidth × textureHeight，每个值就是该 RGB 像素在 RGB 坐标系下的 Z，原样返回，不做 IR→RGB 变换；alignment.z_frame = rgb、z_transformed = false，并附 alignment.rgb_intrinsics（fx, fy, cx, cy），可用 X = (u - cx) * Z / fx、Y = (v - cy) * Z / fy 还原 RGB 坐标系下的 X、Y。frameData.point3D 始终是 IR 网格（irWidth × irHeight × 3），即使深度已对齐到 RGB 也标记为 /depth 坐标系，不作为 RGB 网格点云使用。只有深度仍在 IR 网格（depthType = 2）时才走重投影兜底。标定文件 cameraParam.json 的 RGB 内参与 Get3DCameraIntrinsic 是否一致，留待后续验证。
 
 `spatial_get_depth` 返回内容：
 

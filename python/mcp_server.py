@@ -431,6 +431,20 @@ def _reproject_depth_to_rgb(
         "basis": "reproject_to_rgb",
         "reprojected": True,
         "reproject_method": method,
+        "depth_source": "reprojected_from_ir_grid",
+        "z_frame": "rgb",
+        "rgb_intrinsics": {
+            "id": rgb_model.id,
+            "frame_id": rgb_model.frame_id,
+            "width": int(rgb_model.width),
+            "height": int(rgb_model.height),
+            "fx": float(rgb_model.fx),
+            "fy": float(rgb_model.fy),
+            "cx": float(rgb_model.cx),
+            "cy": float(rgb_model.cy),
+            "source": "frame calibration (SDK Get3DCameraIntrinsic CAM_RGB on LIVE)",
+            "unproject": "X = (u - cx) * Z / fx; Y = (v - cy) * Z / fy; Z = depth pixel value",
+        },
         "source_depth_alignment": source_alignment,
         "source_depth_frame_id": depth["frame_id"],
         "reference": {
@@ -450,15 +464,50 @@ def _reproject_depth_to_rgb(
     return data, valid, alignment
 
 
+def _rgb_intrinsics(frame: spatial.SpatialFrame, rgb: dict[str, Any]) -> dict[str, Any] | None:
+    """RGB intrinsics so callers can recover X, Y in the RGB frame from aligned Z."""
+    try:
+        cal = frame.get_calibration()
+    except spatial.SpatialError:
+        return None
+    model = _find_camera_model(cal, frame_id=rgb["frame_id"], intrinsics_id=rgb.get("intrinsics_id"))
+    if model is None:
+        return None
+    return {
+        "id": model.id,
+        "frame_id": model.frame_id,
+        "width": int(model.width),
+        "height": int(model.height),
+        "fx": float(model.fx),
+        "fy": float(model.fy),
+        "cx": float(model.cx),
+        "cy": float(model.cy),
+        "source": "frame calibration (SDK Get3DCameraIntrinsic CAM_RGB on LIVE)",
+        "unproject": "X = (u - cx) * Z / fx; Y = (v - cy) * Z / fy; Z = depth pixel value",
+    }
+
+
 def _sdk_aligned_rgbd_block(
-    depth: dict[str, Any], rgb: dict[str, Any], depth_h: int, depth_w: int
+    depth: dict[str, Any],
+    rgb: dict[str, Any],
+    depth_h: int,
+    depth_w: int,
+    rgb_intrinsics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     rgb_h, rgb_w = int(rgb["shape"][0]), int(rgb["shape"][1])
     return {
         "mode": "rgbd_to_rgb",
-        "description": "RGBD: depth SDK-aligned to RGB image grid (Alignment.TO_RGB)",
+        "description": (
+            "RGBD: depth SDK-aligned to RGB image grid (Alignment.TO_RGB, depthType=1). "
+            "depthmap returned unchanged; each value is Z in the RGB coordinate system."
+        ),
         "basis": "sdk_alignment_enum",
         "reprojected": False,
+        "depth_source": "sdk_depthmap",
+        "depth_values": "sdk_depthmap_passthrough",
+        "z_frame": "rgb",
+        "z_transformed": False,
+        "rgb_intrinsics": rgb_intrinsics,
         "source_depth_alignment": "TO_RGB",
         "source_depth_frame_id": depth["frame_id"],
         "reference": {
@@ -506,9 +555,30 @@ def _prepare_rgbd_depth(
     depth_alignment = _enum_name(depth.get("alignment"))
     data, valid = _depth_arrays(depth)
     height, width = int(data.shape[0]), int(data.shape[1])
+    rgb_h, rgb_w = int(rgb["shape"][0]), int(rgb["shape"][1])
     sdk_aligned = depth_alignment == "TO_RGB" and depth["frame_id"] == rgb["frame_id"]
     if sdk_aligned:
-        return data, valid, _sdk_aligned_rgbd_block(depth, rgb, height, width)
+        # depthType=1: depthmap is textureWidth x textureHeight and its Z is already
+        # Z in the RGB coordinate system. Return it unchanged; never reproject it and
+        # never use point3D (IR grid) for it.
+        if (height, width) != (rgb_h, rgb_w):
+            raise DepthDeliveryError(
+                {
+                    "code": "RGBD_SIZE_MISMATCH",
+                    "message": (
+                        "Depth is labelled RGB-aligned but its size differs from the RGB image; "
+                        "refusing to relabel or reproject it."
+                    ),
+                    "camera_has_rgb": True,
+                    "depth_shape": [height, width],
+                    "rgb_shape": [rgb_h, rgb_w],
+                    "depth_alignment": depth_alignment,
+                }
+            )
+        return data, valid, _sdk_aligned_rgbd_block(
+            depth, rgb, height, width, _rgb_intrinsics(frame, rgb)
+        )
+    # Depth still on the IR/mono grid (depthType=2): reproject as fallback.
     return _reproject_depth_to_rgb(frame, depth, rgb)
 
 
